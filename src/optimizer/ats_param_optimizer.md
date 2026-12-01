@@ -49,6 +49,7 @@ Loads the CSV, splits long/short, and prints:
 |---|---|---|
 | `--min-n N` | 30 | Minimum trades required in any filtered subset (overfitting guard) |
 | `--top-n N` | 8 | How many top single-parameters feed into the combo search / how many rows print per section |
+| `--params C1,C2,...` | auto | Restrict analysis to the listed numeric CSV columns |
 | `--output PATH` | none | Write the full structured report as JSON to `PATH` |
 | `--compare-filter "..."` | none | Evaluate a specific filter string instead of (or alongside) the full sweep |
 | `--direction {long,short,both}` | both | Restrict `--compare-filter` evaluation to one direction |
@@ -59,6 +60,12 @@ Run the full sweep with a stricter sample-size guard and more candidates reporte
 
 ```bash
 python ats_param_optimizer.py trades.csv --min-n 30 --top-n 8
+```
+
+Analyze only selected indicator columns:
+
+```bash
+python ats_param_optimizer.py trades.csv --params ind_CVDSpeedPct,ind_CVDAcelPct,ind_PipSpeed,ind_ATRsFromHma
 ```
 
 Save the full structured results for later comparison (e.g. checking whether a

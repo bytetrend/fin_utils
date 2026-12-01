@@ -63,7 +63,7 @@ class Column(str, Enum):
     IND_CVD_SPEED_PCT = "ind_CVDSpeedPct"
     IND_CVD_DELTA_PCT = "ind_CVDDeltaPct"
     IND_CVD_ACEL_PCT = "ind_CVDAcelPct"
-    IND_REV_ATRS_PER_SEC = "ind_RevATRsPerSec"
+#    IND_REV_ATRS_PER_SEC = "ind_RevATRsPerSec"
     IND_DELTA_ATRS = "ind_DeltaATRs"
     IND_AVG_ATR = "ind_AvgATR"
     IND_BAR_ATR = "ind_BarATR"
@@ -114,7 +114,7 @@ REVERSAL_PARAM_COLUMNS = [
     Column.IND_CVD_SPEED_PCT.value,
     Column.IND_CVD_DELTA_PCT.value,
     Column.IND_CVD_ACEL_PCT.value,
-    Column.IND_REV_ATRS_PER_SEC.value,
+#    Column.IND_REV_ATRS_PER_SEC.value,
     Column.IND_DELTA_ATRS.value,
     Column.IND_AVG_ATR.value,
     Column.IND_BAR_ATR.value,
@@ -126,8 +126,6 @@ REVERSAL_PARAM_COLUMNS = [
     Column.IND_PIP_SPEED_ACEL_NORM.value,
     Column.IND_ATRS_FROM_HMA.value,
     Column.IND_DELTA_PIPS.value,
-    Column.IND_PATTERN_ENTRY_SCORE.value,
-    Column.IND_CVD_ENTRY_SCORE.value,
     Column.IND_PIP_SPEED_TREND_PCT.value,
     Column.IND_HMA_GAP_STD_DEV.value,
     Column.IND_HMA_GAP_CV.value,
@@ -314,9 +312,11 @@ class ColumnSelector:
 
     @staticmethod
     def get_param_columns(df: pd.DataFrame, explicit: Optional[list] = None,
-                           non_param_columns: set = NON_PARAM_COLUMNS,
+                           non_param_columns: Optional[set] = None,
                            exclude_boolean_flags: bool = True,
                            min_unique: int = 3) -> list:
+        if non_param_columns is None:
+            non_param_columns = NON_PARAM_COLUMNS
         if explicit:
             # Allow explicit parameters to include comparison operators (e.g.
             # "ind_DeltaPips<98.0"). Extract the column name on the LHS of any

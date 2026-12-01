@@ -31,6 +31,7 @@ consolidated into the `GridSearchOptimizer` class.
 Usage:
     python ats_param_optimizer.py trades.csv
     python ats_param_optimizer.py trades.csv --min-n 30 --top-n 8
+    python ats_param_optimizer.py trades.csv --params ind_CVDSpeedPct,ind_PipSpeed
     python ats_param_optimizer.py trades.csv --output report.json
     python ats_param_optimizer.py trades.csv --compare-filter "ind_FullDeltaATRs>=9,ind_FullAngle>=26" --direction long
 
@@ -456,6 +457,9 @@ def main():
                     help=f"Minimum trades required in a filtered subset (default {MIN_N_DEFAULT})")
     ap.add_argument("--top-n", type=int, default=8,
                     help="How many top single-parameters to carry into combo search / report (default 8)")
+    ap.add_argument("--params", default=None,
+                    help="Comma-separated list of numeric parameter columns to analyze "
+                         "(default: use strategy parameters or auto-detect)")
     ap.add_argument("--output", default=None,
                     help="Optional path to write the full JSON report")
     ap.add_argument("--compare-filter", default=None,
@@ -468,16 +472,30 @@ def main():
     opt = GridSearchOptimizer(min_n=args.min_n, top_n=args.top_n)
 
     df = opt.load_trades(args.csv_path)
-    strategy = strategy_from_csv_path(args.csv_path)
-    if strategy:
-        params = [
-            column for column in STRATEGY_PARAM_COLUMNS[strategy]
-            if column in df.columns
-            and pd.api.types.is_numeric_dtype(df[column])
-            and df[column].nunique(dropna=True) >= 3
+    if args.params is not None:
+        params = [param.strip() for param in args.params.split(",")]
+        if not params or any(not param for param in params):
+            ap.error("--params must contain a comma-separated list of non-empty column names")
+        missing_params = [param for param in params if param not in df.columns]
+        non_numeric_params = [
+            param for param in params
+            if param in df.columns and not pd.api.types.is_numeric_dtype(df[param])
         ]
+        if missing_params:
+            ap.error(f"parameters not found in CSV: {missing_params}")
+        if non_numeric_params:
+            ap.error(f"parameters must be numeric columns: {non_numeric_params}")
     else:
-        params = opt.get_param_columns(df)
+        strategy = strategy_from_csv_path(args.csv_path)
+        if strategy:
+            params = [
+                column for column in STRATEGY_PARAM_COLUMNS[strategy]
+                if column in df.columns
+                and pd.api.types.is_numeric_dtype(df[column])
+                and df[column].nunique(dropna=True) >= 3
+            ]
+        else:
+            params = opt.get_param_columns(df)
     flags = opt.get_boolean_flag_columns(df)
 
     long_df, short_df = opt.split_by_direction(df)

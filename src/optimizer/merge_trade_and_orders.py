@@ -24,6 +24,10 @@ def parse_args():
         dest="extra_dir",
         help="Append this subdirectory to the signal and output directories.",
     )
+    parser.add_argument(
+        "--folders",
+        help="Comma-separated subdirectories under the signal directory.",
+    )
     return parser.parse_args()
 
 
@@ -75,10 +79,15 @@ def order_key(symbol, row):
     )
 
 
-def load_orders(strategy, recursive=False):
+def load_orders(strategy, recursive=False, directories=None):
     orders_by_key = defaultdict(list)
     order_fields = []
-    files = find_csv_files(LOG_SIGNAL_DIR, f"{strategy}-*-orders.csv", recursive=recursive)
+    signal_dirs = directories or [LOG_SIGNAL_DIR]
+    files = []
+    for directory in signal_dirs:
+        files.extend(
+            find_csv_files(directory, f"{strategy}-*-orders.csv", recursive=recursive)
+        )
 
     for path in files:
         symbol = symbol_from_filename(path)
@@ -94,9 +103,16 @@ def load_orders(strategy, recursive=False):
     return orders_by_key, order_fields
 
 
-def process_strategy(strategy, recursive=False):
-    orders_by_key, order_fields = load_orders(strategy, recursive=recursive)
-    trade_files = find_csv_files(LOG_SIGNAL_DIR, f"{strategy}-*-trades.csv", recursive=recursive)
+def process_strategy(strategy, recursive=False, directories=None):
+    signal_dirs = directories or [LOG_SIGNAL_DIR]
+    orders_by_key, order_fields = load_orders(
+        strategy, recursive=recursive, directories=signal_dirs
+    )
+    trade_files = []
+    for directory in signal_dirs:
+        trade_files.extend(
+            find_csv_files(directory, f"{strategy}-*-trades.csv", recursive=recursive)
+        )
     trade_fields = []
     merged_rows = []
 
@@ -145,7 +161,15 @@ if __name__ == "__main__":
     if args.extra_dir:
         LOG_SIGNAL_DIR = os.path.join(LOG_SIGNAL_DIR, args.extra_dir)
         OUT_DIR = os.path.join(OUT_DIR, args.extra_dir)
+    folders = [folder.strip() for folder in args.folders.split(",")] if args.folders else []
+    if any(not folder for folder in folders):
+        raise SystemExit("--folders must contain a comma-separated list of non-empty folder names.")
+    signal_dirs = [os.path.join(LOG_SIGNAL_DIR, folder) for folder in folders] or [LOG_SIGNAL_DIR]
     os.makedirs(OUT_DIR, exist_ok=True)
     for strategy_name in STRATEGIES:
-        process_strategy(strategy_name, recursive=args.recursive)
+        process_strategy(
+            strategy_name,
+            recursive=args.recursive,
+            directories=signal_dirs,
+        )
     print("Done")

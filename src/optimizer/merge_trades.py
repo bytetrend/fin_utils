@@ -1,6 +1,7 @@
 import argparse
 import csv
 import glob
+import math
 import os
 import shutil
 from datetime import datetime
@@ -27,6 +28,10 @@ def parse_args():
         "--extra_dir",
         dest="extra_dir",
         help="Append this subdirectory to the signal, indicator, and output directories.",
+    )
+    parser.add_argument(
+        "--folders",
+        help="Comma-separated subdirectories under the signal and indicator directories.",
     )
     return parser.parse_args()
 
@@ -116,10 +121,12 @@ def norm_time_from_trade(s):
     return s[:5]
 
 
-def load_indicators(strategy, recursive=False):
-    files = find_csv_files(LOG_IND_DIR, f"{strategy}-*.csv", recursive=recursive)
-    # best[key] = (has_rt1, tick, computertime, row)
-    best = {}
+def load_indicators(strategy, recursive=False, directories=None):
+    indicator_dirs = directories or [LOG_IND_DIR]
+    files = []
+    for directory in indicator_dirs:
+        files.extend(find_csv_files(directory, f"{strategy}-*.csv", recursive=recursive))
+    first_signal_rows = {}
     fieldnames = None
     for f in files:
         # Extract symbol from filename: Strategy-Symbol-*.csv
@@ -135,52 +142,40 @@ def load_indicators(strategy, recursive=False):
                     fieldnames = cleaned
             for row in reader:
                 row = {k: v for k, v in row.items() if k is not None and str(k).strip()}
-                rt_raw = (row.get('R/T') or '').strip()
-                has_rt1 = rt_raw in ('1', '1.0', 'True')
+                try:
+                    signal_sent = float((row.get('SignalSent') or '').strip())
+                except ValueError:
+                    continue
+                if not math.isfinite(signal_sent) or signal_sent == 0:
+                    continue
 
                 bdate = norm_date_from_indicator(row.get('BarDate', ''))
                 btime = norm_time_from_indicator(row.get('BarTime', ''))
                 bnum = (row.get('BarNumber') or '').strip()
-                key = (symbol, bdate, btime, bnum)
-
-                tick_raw = row.get('Tick', '')
-                try:
-                    tick_v = float(tick_raw)
-                except Exception:
-                    tick_v = float('inf')
-
-                comp = row.get('computertime', '')
-                try:
-                    comp_v = float(comp)
-                except Exception:
-                    comp_v = 0.0
-
-                prev = best.get(key)
-                if prev is None:
-                    best[key] = (has_rt1, tick_v, comp_v, row)
-                else:
-                    prev_has_rt1, prev_tick, prev_comp, prev_row = prev
-                    replace = False
-                    # Prefer rows with R/T == 1
-                    if has_rt1 and not prev_has_rt1:
-                        replace = True
-                    elif has_rt1 == prev_has_rt1:
-                        # lower tick wins
-                        if tick_v < prev_tick:
-                            replace = True
-                        elif tick_v == prev_tick:
-                            # tie-breaker: prefer latest computertime
-                            if comp_v >= prev_comp:
-                                replace = True
-                    if replace:
-                        best[key] = (has_rt1, tick_v, comp_v, row)
-    # return mapping key->row (selected) and indicator fieldnames
-    return {k: v[3] for k, v in best.items()}, (fieldnames or [])
+                signal_key = (symbol, bdate, bnum)
+                if signal_key not in first_signal_rows:
+                    first_signal_rows[signal_key] = (
+                        (symbol, bdate, btime, bnum),
+                        row,
+                    )
+    indicators = {key: row for key, row in first_signal_rows.values()}
+    return indicators, (fieldnames or [])
 
 
-def process_strategy(strategy, recursive=False):
-    indicators, ind_fields = load_indicators(strategy, recursive=recursive)
-    trade_files = find_csv_files(LOG_SIGNAL_DIR, f"{strategy}-*-trades.csv", recursive=recursive)
+def process_strategy(strategy, recursive=False, signal_dirs=None, indicator_dirs=None):
+    indicators, ind_fields = load_indicators(
+        strategy, recursive=recursive, directories=indicator_dirs
+    )
+    indicators_by_signal = {
+        (symbol, bdate, bnum): row
+        for (symbol, bdate, _btime, bnum), row in indicators.items()
+    }
+    trade_dirs = signal_dirs or [LOG_SIGNAL_DIR]
+    trade_files = []
+    for directory in trade_dirs:
+        trade_files.extend(
+            find_csv_files(directory, f"{strategy}-*-trades.csv", recursive=recursive)
+        )
     merged_rows = []
     missing_rows = []
     trade_fields = None
@@ -205,8 +200,7 @@ def process_strategy(strategy, recursive=False):
                 ind = indicators.get(key)
                 # Fallback: if no exact time match, try matching by symbol/date/bar number and ignore time.
                 if not ind:
-                    ind = next((row for (sym, bdate, btime, bnum), row in indicators.items()
-                                if sym == symbol and bdate == edate and bnum == sbar), None)
+                    ind = indicators_by_signal.get((symbol, edate, sbar))
                 merged = dict(tro)
                 if ind:
                     for k, v in ind.items():
@@ -258,9 +252,19 @@ if __name__ == '__main__':
         LOG_SIGNAL_DIR = os.path.join(LOG_SIGNAL_DIR, args.extra_dir)
         LOG_IND_DIR = os.path.join(LOG_IND_DIR, args.extra_dir)
         OUT_DIR = os.path.join(OUT_DIR, args.extra_dir)
+    folders = [folder.strip() for folder in args.folders.split(",")] if args.folders else []
+    if any(not folder for folder in folders):
+        raise SystemExit("--folders must contain a comma-separated list of non-empty folder names.")
+    signal_dirs = [os.path.join(LOG_SIGNAL_DIR, folder) for folder in folders] or [LOG_SIGNAL_DIR]
+    indicator_dirs = [os.path.join(LOG_IND_DIR, folder) for folder in folders] or [LOG_IND_DIR]
     os.makedirs(OUT_DIR, exist_ok=True)
     for s in STRATEGIES:
-        process_strategy(s, recursive=args.recursive)
+        process_strategy(
+            s,
+            recursive=args.recursive,
+            signal_dirs=signal_dirs,
+            indicator_dirs=indicator_dirs,
+        )
     # Move temp files to final location
     for s in STRATEGIES:
         for suffix in ["-merged.csv", "-mising-signal.csv"]:
