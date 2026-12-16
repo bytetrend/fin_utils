@@ -6,11 +6,12 @@ import os
 import shutil
 from datetime import datetime
 
+from optimizer_constants import STRATEGIES
+
 LOG_SIGNAL_DIR = r"C:\Invest\logs\signal"
 LOG_IND_DIR = r"C:\Invest\logs\ind"
 OUT_DIR = r"C:\Invest\logs\merged"
 TEMP_OUT_DIR = r"C:\Invest\logs\merged_tmp"
-STRATEGIES = ["AtsSlowReversal", "AtsFastReversal","AtsTrendAcceleration"]
 
 os.makedirs(TEMP_OUT_DIR, exist_ok=True)
 
@@ -267,7 +268,7 @@ if __name__ == '__main__':
         )
     # Move temp files to final location
     for s in STRATEGIES:
-        for suffix in ["-merged.csv", "-mising-signal.csv"]:
+        for suffix in ["-merged.csv", "-missing-signal.csv"]:
             src = os.path.join(TEMP_OUT_DIR, f"{s}{suffix}")
             dst = os.path.join(OUT_DIR, f"{s}{suffix}")
             if os.path.exists(src):

@@ -31,6 +31,7 @@ def existing_file(path: str) -> str:
         raise ArgumentTypeError(f"input file does not exist: {path}")
     return path
 
+STRATEGIES = ["AtsSlowReversal", "AtsFastReversal","AtsTrendAcceleration"]
 
 # ============================================================================
 # Column enum -- every column name from the merged trade CSV, defined once.
@@ -63,7 +64,7 @@ class Column(str, Enum):
     IND_CVD_SPEED_PCT = "ind_CVDSpeedPct"
     IND_CVD_DELTA_PCT = "ind_CVDDeltaPct"
     IND_CVD_ACEL_PCT = "ind_CVDAcelPct"
-#    IND_REV_ATRS_PER_SEC = "ind_RevATRsPerSec"
+    IND_CVD_ACEL_PCT_1 = "ind_CVDAcelPct_1"
     IND_DELTA_ATRS = "ind_DeltaATRs"
     IND_AVG_ATR = "ind_AvgATR"
     IND_BAR_ATR = "ind_BarATR"
@@ -75,6 +76,7 @@ class Column(str, Enum):
     IND_PIP_SPEED_ACEL = "ind_PipSpeedAcel"
     IND_PIP_SPEED_ACEL_NORM = "ind_PipSpeedAcelNorm"
     IND_ATRS_FROM_HMA = "ind_ATRsFromHma"
+    IND_ATRS_FROM_SLOW_HMA = "ind_ATRsFromSlowHma"
     IND_DELTA_PIPS = "ind_DeltaPips"
     IND_PATTERN_ENTRY_SCORE = "ind_PatternEntryScore"
     IND_CVD_ENTRY_SCORE = "ind_CVDEntryScore"
@@ -82,7 +84,6 @@ class Column(str, Enum):
     IND_HMA_GAP_STD_DEV = "ind_HMAGapStdDev"
     IND_HMA_GAP_MEAN = "ind_HMAGapMean"
     IND_HMA_GAP_CV = "ind_HMAGapCV"
-    IND_CVDCOMBINEDVAL = "ind_CVDCombinedVal"
     IND_TWOBARTRUERANGEVAL = "ind_TwoBarTrueRangeVal"
     IND_C1 = "ind_C1"
     IND_C2 = "ind_C2"
@@ -114,7 +115,7 @@ REVERSAL_PARAM_COLUMNS = [
     Column.IND_CVD_SPEED_PCT.value,
     Column.IND_CVD_DELTA_PCT.value,
     Column.IND_CVD_ACEL_PCT.value,
-#    Column.IND_REV_ATRS_PER_SEC.value,
+    Column.IND_CVD_ACEL_PCT_1.value,
     Column.IND_DELTA_ATRS.value,
     Column.IND_AVG_ATR.value,
     Column.IND_BAR_ATR.value,
@@ -125,30 +126,31 @@ REVERSAL_PARAM_COLUMNS = [
     Column.IND_PIP_SPEED_ACEL.value,
     Column.IND_PIP_SPEED_ACEL_NORM.value,
     Column.IND_ATRS_FROM_HMA.value,
+    Column.IND_ATRS_FROM_SLOW_HMA.value,
     Column.IND_DELTA_PIPS.value,
     Column.IND_PIP_SPEED_TREND_PCT.value,
     Column.IND_HMA_GAP_STD_DEV.value,
+    Column.IND_HMA_GAP_MEAN.value,
     Column.IND_HMA_GAP_CV.value,
+]
+
+TREND_ACCELERATION_PARAM_COLUMNS = [
+     Column.IND_CVD_SPEED_PCT.value,
+     Column.IND_CVD_DELTA_PCT.value,
+     Column.IND_CVD_ACEL_PCT.value,
+     Column.IND_CVD_ACEL_PCT_1.value,
+     Column.IND_AVG_ATR.value,
+     Column.IND_BAR_ATR.value,
+     Column.IND_BAR_ATR_1.value,
+     Column.IND_TWOBARTRUERANGEVAL.value,
+     Column.IND_PIP_SPEED.value,
+     Column.IND_ATRS_FROM_HMA.value,
 ]
 
 STRATEGY_PARAM_COLUMNS = {
     "AtsFastReversal": REVERSAL_PARAM_COLUMNS,
     "AtsSlowReversal": REVERSAL_PARAM_COLUMNS,
-    "AtsTrendAcceleration": [
-        Column.IND_CVD_SPEED_PCT.value,
-        Column.IND_CVD_DELTA_PCT.value,
-        Column.IND_CVD_ACEL_PCT.value,
-        Column.IND_DELTA_ATRS.value,
-        Column.IND_AVG_ATR.value,
-        Column.IND_BAR_ATR.value,
-        Column.IND_BAR_ATR_1.value,
-        Column.IND_ANGLE.value,
-        Column.IND_PIP_SPEED.value,
-        Column.IND_ATRS_FROM_HMA.value,
-        Column.IND_DELTA_PIPS.value,
-        Column.IND_TWOBARTRUERANGEVAL.value,
-        Column.IND_CVDCOMBINEDVAL.value,
-    ],
+    "AtsTrendAcceleration":TREND_ACCELERATION_PARAM_COLUMNS,
 }
 
 REVERSAL_ENTRY_SCORE_COMPONENTS = [

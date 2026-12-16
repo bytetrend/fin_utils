@@ -2,6 +2,8 @@
 C:\Invest\repo\fin_utils\.venv\Scripts\python.exe C:\Invest\repo\fin_utils\src\optimizer\merge_trades.py
 C:\Invest\repo\fin_utils\.venv\Scripts\python.exe C:\Invest\repo\fin_utils\src\optimizer\merge_trade_and_orders.py
 
+C:\Invest\repo\fin_utils\.venv\Scripts\python.exe C:\Invest\repo\fin_utils\src\optimizer\build_signals.py
+
 C:\Invest\repo\fin_utils\.venv\Scripts\python.exe C:\Invest\repo\fin_utils\src\optimizer\ats_performance_report.py C:\Invest\logs\merged\AtsFastReversal-merged.csv --excel C:\Invest\logs\merged\AtsFastReversal-report.xls
 C:\Invest\repo\fin_utils\.venv\Scripts\python.exe C:\Invest\repo\fin_utils\src\optimizer\ats_performance_report.py C:\Invest\logs\merged\AtsSlowReversal-merged.csv --excel C:\Invest\logs\merged\AtsSlowReversal-report.xls
 C:\Invest\repo\fin_utils\.venv\Scripts\python.exe C:\Invest\repo\fin_utils\src\optimizer\ats_performance_report.py C:\Invest\logs\merged\AtsTrendAcceleration-merged.csv --excel C:\Invest\logs\merged\AtsTrendAcceleration-report.xls
