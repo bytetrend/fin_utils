@@ -7,12 +7,23 @@ Input log format (what the strategy writes today):
   * a header row (may repeat many times in the same file, may be missing for a batch)
   * a row with SignalSent = 1 / -1  -> the signal
   * following rows with SignalSent = 0 -> the closes of the next bars
+    ONLY exactly +1 / -1 is treated as a signal, everything else is just a bar close.
+  * KNOWN INDICATOR BUG (Dec 2026 logs): rows that are not +/-1 signal rows are written
+    WITHOUT the SignalSent value, so from that column on they are shifted one place:
+        header:  SignalSent  CVDSpeedPct  CVDDeltaPct  CVDAcelPct    CVDAcelPct_1
+        actual:  Speed       Delta        Accel        Accel_1       Accel_1 (again)
+    The layout is detected per file (Accel_1 of bar n == "CVDDeltaPct" column of bar
+    n-1) and those rows are read back into the right fields. Files written correctly
+    are left alone.
+  * indicator values for a signal come from the LAST row of the signal bar that still
+    shows the setup (BasicSetup == direction), whichever layout it was written in;
+    the entry price is still the first tick of the signal bar.
   * rows are in time order inside each file; batches can overlap (a new signal can
     start before the previous batch's 20 bars are done)
 
 Because overlapping batches are possible, forward closes are NOT taken from "the rows
 after the signal row". They are rebuilt from the per-bar close series of the same
-Symbol + BarDate: close(BarNumber + k) for k = 1..N. A missing bar becomes null.
+Symbol + BarDate + Interval: close(BarNumber + k) for k = 1..N. A missing bar becomes null.
 
 Usage
   python build_signals.py                         # C:\\Invest\\logs\\ind -> C:\\Invest\\logs\\merged (.json)
@@ -36,6 +47,7 @@ import sys
 from collections import OrderedDict, defaultdict
 
 from optimizer_constants import STRATEGIES
+
 LOG_IND_DIR = r"C:\Invest\logs\ind"
 OUT_DIR = r"C:\Invest\logs\merged"
 
@@ -106,10 +118,21 @@ def resolve_output(out, input_files):
     return output_dir, ext
 
 
+def interval_from_path(path):
+    """Bar interval from a log name like AtsFastReversal-AAPL-1-10-...csv (ChartName =
+    Symbol-BarType-BarInterval). Returns None when the name doesn't follow that pattern."""
+    parts = os.path.splitext(os.path.basename(path))[0].split("-")
+    try:
+        return int(parts[3])
+    except (IndexError, ValueError):
+        return None
+
+
 def read_file(path, stats):
     """Yield dict records. Re-reads the header every time a header row appears."""
     header = None
     stem = os.path.splitext(os.path.basename(path))[0]
+    file_interval = interval_from_path(path)
     with open(path, newline="", encoding="utf-8-sig") as fh:
         for row in csv.reader(line.replace("\0", "") for line in fh):  # tolerate NUL bytes from interrupted writes
             if not row or not any(c.strip() for c in row):
@@ -128,7 +151,51 @@ def read_file(path, stats):
             if "Symbol" not in rec:
                 rec["Symbol"] = stem
                 stats["symbol_from_filename"] = True
+            if rec.get("Interval") in (None, "") and file_interval is not None:
+                rec["Interval"] = file_interval
+                stats["interval_from_filename"] = True
             yield rec
+
+
+# --------------------------------------------------------------------------- layout fix
+CVD_SHIFT = [("CVDSpeedPct", "SignalSent"), ("CVDDeltaPct", "CVDSpeedPct"),
+             ("CVDAcelPct", "CVDDeltaPct"), ("CVDAcelPct_1", "CVDAcelPct")]  # (true field, column it sits in)
+
+
+def is_signal_value(x):
+    return str(x).strip() in ("1", "-1", "1.0", "-1.0", "1.00", "-1.00")
+
+
+def detect_shift(recs):
+    """True if the file's non-signal rows are written one column off (see module doc).
+    Test: on consecutive non-signal bars, does the CVDAcelPct_1 column equal the previous
+    bar's CVDDeltaPct column (shifted) or its CVDAcelPct column (correct layout)?"""
+    need = {"SignalSent", "CVDSpeedPct", "CVDDeltaPct", "CVDAcelPct", "CVDAcelPct_1", "BarNumber"}
+    shifted = normal = 0
+    prev = None
+    for r in recs:
+        if not need.issubset(r):
+            return False, 0, 0
+        if prev is not None and not is_signal_value(r["SignalSent"]) and not is_signal_value(prev["SignalSent"]):
+            try:
+                if int(float(r["BarNumber"])) == int(float(prev["BarNumber"])) + 1:
+                    a1 = float(r["CVDAcelPct_1"])
+                    shifted += a1 == float(prev["CVDDeltaPct"])
+                    normal += a1 == float(prev["CVDAcelPct"])
+            except ValueError:
+                pass
+        prev = r
+    tested = max(shifted, normal)
+    return (tested >= 10 and shifted >= 0.9 * tested and shifted > normal), shifted, normal
+
+
+def unshift(rec):
+    """Move a shifted non-signal row's CVD values back into the right fields."""
+    raw = dict(rec)
+    for true_field, column in CVD_SHIFT:
+        rec[true_field] = raw[column]
+    rec["SignalSent"] = "0"
+    return rec
 
 
 # --------------------------------------------------------------------------- building
@@ -146,6 +213,8 @@ def parse_row(rec):
         "BarNumber": bar,
         "Tick": int(float(rec["Tick"])) if rec.get("Tick") not in (None, "") else None,
         "Interval": int(float(rec["Interval"])) if rec.get("Interval") not in (None, "") else None,
+        "BasicSetup": int(float(rec["BasicSetup"])) if rec.get("BasicSetup") not in (None, "") else None,
+        "shifted": rec.get("_shifted", False),
         "SignalSent": sig,
         "Close": close,
         "computertime": rec.get("computertime", ""),
@@ -159,34 +228,57 @@ def r4(x):
 
 
 def build_signals(files, horizon, stats):
-    by_day = defaultdict(list)  # (symbol, date) -> rows in file order
+    # (symbol, date, interval) -> rows in file order. Interval MUST be part of the key:
+    # 10- and 20-tick charts of one symbol can reach the same BarNumbers on the same day,
+    # and their closes would overwrite each other.
+    by_day = defaultdict(list)
     for path in files:
-        for rec in read_file(path, stats):
+        recs = list(read_file(path, stats))
+        shifted, n_sh, n_ok = detect_shift(recs)
+        if shifted:
+            stats["files_shifted_layout"] += 1
+            for rec in recs:
+                if not is_signal_value(rec["SignalSent"]):
+                    unshift(rec)
+                    rec["_shifted"] = True
+                    stats["rows_unshifted"] += 1
+        elif n_sh or n_ok:
+            stats["files_normal_layout"] += 1
+        for rec in recs:
             r = parse_row(rec)
             if r is None:
                 stats["unparsable_rows"] += 1
                 continue
-            by_day[(r["Symbol"], r["BarDate"])].append(r)
+            if r["Interval"] is None:
+                stats["rows_without_interval"] += 1
+            by_day[(r["Symbol"], r["BarDate"], r["Interval"])].append(r)
             stats["data_rows"] += 1
 
     signals, seen = [], set()
-    for (sym, date), rows in by_day.items():
+    for (sym, date, interval), rows in by_day.items():
         closes = {}
         for r in rows:  # last close seen for each bar = the bar's close
             closes[r["BarNumber"]] = r["Close"]
         groups = OrderedDict()
         for r in rows:
-            if r["SignalSent"] != 0:
+            if r["SignalSent"] in (1, -1):
                 groups.setdefault((r["BarNumber"], r["SignalSent"]), []).append(r)
+            elif r["SignalSent"] != 0:
+                stats["non_signal_values"] += 1  # unexpected after unshifting: a bar close, not a signal
         for (bar, sg), g in groups.items():
-            key = (sym, date, bar, sg)
+            key = (sym, date, interval, bar, sg)
             if key in seen:  # same signal present in two files
                 stats["duplicate_signals"] += 1
                 continue
             seen.add(key)
-            first, last = g[0], g[-1]
-            # entry price = first tick of the signal bar; indicators = last signal tick of
-            # that bar (the CVD values are fuller than on the very first tick of a new bar)
+            first = g[0]
+            # entry price = first tick of the signal bar. Indicators = the LAST row of that
+            # bar that still shows the setup (BasicSetup == direction); late-tick rows are
+            # often written in the non-signal layout and have the fuller CVD values.
+            same_bar = [r for r in rows if r["BarNumber"] == bar and r["BasicSetup"] == sg]
+            last = same_bar[-1] if same_bar else g[-1]
+            if last is not g[-1]:
+                stats["signals_values_from_later_row"] += 1
             fwd = [closes.get(bar + k) for k in range(1, horizon + 1)]
             atr = last["ind"].get("AvgATR")
             rets = []
@@ -194,7 +286,7 @@ def build_signals(files, horizon, stats):
                 if c is None or not atr or atr <= 0:
                     rets.append(None)
                 else:
-                    rets.append(sg * (c - first["Close"]) / atr)
+                    rets.append(sg * (c - first["Close"]) / atr)  # sg is exactly +1 / -1 here
             valid = [x for x in rets if x is not None]
             ind = dict(last["ind"])
             spd, acel = ind.get("CVDSpeedPct"), ind.get("CVDAcelPct")
@@ -206,7 +298,7 @@ def build_signals(files, horizon, stats):
                 "SpeedPlusAcelAligned": None if spd is None or acel is None else sg * (spd + acel),
             }
             signals.append({
-                "id": "%s-%s-%d" % (sym, date, bar),
+                "id": "%s-%s-%d-%s-%s" % (sym, date, bar, interval, "L" if sg > 0 else "S"),
                 "symbol": sym,
                 "date": date,
                 "time": first["BarTime"],
@@ -215,11 +307,13 @@ def build_signals(files, horizon, stats):
                 "signal": sg,
                 "tick_first": first["Tick"],
                 "tick_last": last["Tick"],
-                "interval": first["Interval"],
+                "interval": interval,
                 "entry_close": first["Close"],
                 "atr": atr,
                 "indicators": ind,
                 "derived": {k: r4(v) for k, v in derived.items()},
+                "values_tick": last["Tick"],
+                "values_row_was_shifted": bool(last["shifted"]),
                 "flags": last["flags"],
                 "fwd_close": fwd,
                 "fwd_ret_atr": [r4(x) for x in rets],
@@ -326,7 +420,10 @@ def main():
             "symbols": sorted({s["symbol"] for s in signals}),
             "dates": [min((s["date"] for s in signals), default=None),
                       max((s["date"] for s in signals), default=None)],
-            "notes": "fwd_ret_atr = direction*(close[k]-entry_close)/AvgATR (positive = in the signal's favor)",
+            "notes": "Only SignalSent == +1/-1 rows are signals. fwd_ret_atr = direction*(close[k]-entry_close)/AvgATR "
+                     "(direction = +1 long / -1 short; positive = in the signal's favor). Forward closes come "
+                     "from the same symbol, date AND interval.",
+            "build_stats": {k: (int(v) if isinstance(v, (bool, int)) else v) for k, v in stats.items()},
         }
         output_path = os.path.join(output_dir, strategy + "-signals" + ext)
         write_output(signals, output_path, a.horizon, a.pretty, meta)
@@ -343,6 +440,17 @@ def main():
             print("WARNING: no Symbol column in some files; the file name was used as the symbol")
         print("signals written   : %d (long %d / short %d), complete %d, duplicates dropped %d" % (
             len(signals), longs, len(signals) - longs, meta["complete_signals"], stats["duplicate_signals"]))
+        if stats["files_shifted_layout"]:
+            print("layout fix        : %d file(s) had shifted non-signal rows; %d rows read back into the right fields"
+                  % (stats["files_shifted_layout"], stats["rows_unshifted"]))
+        if stats["signals_values_from_later_row"]:
+            print("indicator values  : %d signal(s) took values from a later row of the signal bar"
+                  % stats["signals_values_from_later_row"])
+        if stats["non_signal_values"]:
+            print("note: %d rows had SignalSent other than 0/+1/-1; used as bar closes only" % stats["non_signal_values"])
+        if stats["rows_without_interval"]:
+            print("WARNING: %d rows had no Interval (no column and none in the file name); "
+                  "they are grouped together and could mix charts" % stats["rows_without_interval"])
         print("symbols           : %d" % len(meta["symbols"]))
         print("output            : %s" % output_path)
 
