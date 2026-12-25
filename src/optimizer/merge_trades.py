@@ -5,7 +5,7 @@ import os
 import shutil
 from datetime import datetime
 
-# Same folder: reuse the builder's fix for logs whose non-signal rows are shifted one column.
+# Same folder: shared fix for logs whose non-signal rows are shifted one column.
 from build_signals import detect_shift, unshift, is_signal_value
 from optimizer_constants import STRATEGIES
 
@@ -29,7 +29,7 @@ def parse_args():
         "--extra-dir",
         "--extra_dir",
         dest="extra_dir",
-        help="Append this subdirectory to the signal, indicator, and output directories.",
+        help="Read the logs from this subdirectory of the signal and indicator directories. Output always goes to OUT_DIR.",
     )
     parser.add_argument(
         "--folders",
@@ -151,6 +151,7 @@ def load_indicators(strategy, recursive=False, directories=None):
     files = []
     for directory in indicator_dirs:
         files.extend(find_csv_files(directory, f"{strategy}-*.csv", recursive=recursive))
+    files = [f for f in files if not f.lower().endswith(("-params.csv", "-trigger.csv"))]
     fieldnames = None
     bars = {}       # (symbol, date, interval, bar) -> rows in file order
     stats = {"files": 0, "files_shifted": 0, "signals": 0, "values_from_later_row": 0}
@@ -295,7 +296,6 @@ if __name__ == '__main__':
     if args.extra_dir:
         LOG_SIGNAL_DIR = os.path.join(LOG_SIGNAL_DIR, args.extra_dir)
         LOG_IND_DIR = os.path.join(LOG_IND_DIR, args.extra_dir)
-        OUT_DIR = os.path.join(OUT_DIR, args.extra_dir)
     folders = [folder.strip() for folder in args.folders.split(",")] if args.folders else []
     if any(not folder for folder in folders):
         raise SystemExit("--folders must contain a comma-separated list of non-empty folder names.")
