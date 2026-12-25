@@ -24,9 +24,13 @@ import os
 from collections import defaultdict
 from datetime import datetime
 
-LOG_SIGNAL_DIR = r"C:\Invest\logs\signal"
-OUT_DIR = r"C:\Invest\logs\merged"
-STRATEGIES = ["AtsSlowReversal", "AtsFastReversal", "AtsTrendAcceleration"]
+from log_schema import ColumnPrefix, LogRow, LogSuffix
+from settings import ConfigLoader
+
+type OrderKey = tuple[str, str, str, str, str]
+"""(symbol, bar type, interval, YYYYMMDD date, signal bar) -- matches a trade with its orders."""
+type ReadStats = dict[str, list[str]]
+"""Per-strategy reading notes, e.g. {"files_without_header": [file names]}."""
 
 ORDERS_HEADER = ("R/T,Shares,Purpose,Type,Name,Market,Limit,Stop,BarDate,BarTime,Close,TickCount,BarNumber,"
                  "SignalBar,BarsInTrade,ExitRevSignal,EntrySignal,CVDDeltaPct,CVDSpeedPct,CVDAcelPct,PipSpeed,"
@@ -34,19 +38,22 @@ ORDERS_HEADER = ("R/T,Shares,Purpose,Type,Name,Market,Limit,Stop,BarDate,BarTime
 SIGNALS_HEADER = "BarDate,BarTime,BarNumber,TickCount,SignalBar,EntrySignal,Close,CVDDeltaPct,CVDSpeedPct,CVDAcelPct,PipSpeed,computertime".split(",")
 RENAME = {"CCVDDeltaPct": "CVDDeltaPct"}
 
-def parse_args():
+def parse_args() -> argparse.Namespace:
+    """Command line of the script (default folders come from config.toml)."""
     parser = argparse.ArgumentParser(description="Merge trade and order CSV files.")
     parser.add_argument("-r", "--recursive", action="store_true",
-                        help="Search for matching CSV files recursively under LOG_SIGNAL_DIR.")
+                        help="Search for matching CSV files recursively under the signal directory.")
     parser.add_argument("--extra-dir", "--extra_dir", dest="extra_dir",
-                        help="Read the logs from this subdirectory of the signal directory. Output always goes to OUT_DIR.")
+                        help="Read the logs from this subdirectory of the signal directory. Output always goes to the out directory.")
     parser.add_argument("--folders", help="Comma-separated subdirectories under the signal directory.")
-    parser.add_argument("--signal-dir", help="Override LOG_SIGNAL_DIR.")
-    parser.add_argument("--out-dir", help="Override OUT_DIR.")
+    parser.add_argument("--signal-dir", help="Override [paths] log_signal_dir.")
+    parser.add_argument("--out-dir", help="Override [paths] out_dir.")
+    ConfigLoader.add_env_argument(parser)
     return parser.parse_args()
 
 
-def find_csv_files(base_dir, filename_pattern, recursive=False):
+def find_csv_files(base_dir: str, filename_pattern: str, recursive: bool = False) -> list[str]:
+    """Sorted paths matching `filename_pattern` in `base_dir` (and below it when recursive); [] if missing."""
     if not os.path.isdir(base_dir):
         return []
     pattern = os.path.join(base_dir, "**", filename_pattern) if recursive else os.path.join(base_dir, filename_pattern)
@@ -55,7 +62,8 @@ def find_csv_files(base_dir, filename_pattern, recursive=False):
 
 
 
-def normalize_date(value):
+def normalize_date(value: str | None) -> str:
+    """Any of the log date formats as YYYYMMDD; unparsable text is returned stripped."""
     value = (value or "").strip()
     for date_format in ("%Y%m%d", "%Y-%m-%d", "%Y/%m/%d", "%m/%d/%Y", "%m/%d/%y"):
         try:
@@ -65,7 +73,8 @@ def normalize_date(value):
     return value
 
 
-def normalize_bar(value):
+def normalize_bar(value: str | None) -> str:
+    """Bar number text without a trailing '.0' ('123.0' -> '123'); other text is returned stripped."""
     value = (value or "").strip()
     try:
         number = float(value)
@@ -76,7 +85,7 @@ def normalize_bar(value):
     return value
 
 
-def chart_from_filename(path):
+def chart_from_filename(path: str) -> tuple[str, str, str]:
     """<Strategy>-<Symbol>-<BarType>-<Interval>-... -> (symbol, bartype, interval)."""
     parts = os.path.basename(path).split("-")
     if len(parts) < 4:
@@ -84,7 +93,8 @@ def chart_from_filename(path):
     return parts[1], parts[2], parts[3]
 
 
-def read_rows(path, known_header, first_field, stats):
+def read_rows(path: str, known_header: list[str], first_field: str,
+              stats: ReadStats) -> tuple[list[LogRow], list[str]]:
     """Rows as dicts. Uses the file's header when present, else known_header (FIX-M1). Skips repeated headers."""
     with open(path, newline="", encoding="utf-8", errors="replace") as f:
         rows = [r for r in csv.reader(f) if any(c.strip() for c in r)]
@@ -108,11 +118,13 @@ def read_rows(path, known_header, first_field, stats):
     return out, header
 
 
-def load_orders(strategy, directories, recursive, stats):
-    orders_by_key = defaultdict(list)
-    order_fields = []
+def load_orders(strategy: str, directories: list[str], recursive: bool,
+                stats: ReadStats) -> tuple[dict[OrderKey, list[LogRow]], list[str]]:
+    """All order rows of a strategy grouped by OrderKey, plus the union of the orders headers."""
+    orders_by_key: defaultdict[OrderKey, list[LogRow]] = defaultdict(list)
+    order_fields: list[str] = []
     for directory in directories:
-        for path in find_csv_files(directory, f"{strategy}-*-orders.csv", recursive):
+        for path in find_csv_files(directory, f"{strategy}-*{LogSuffix.ORDERS}", recursive):
 
             symbol, bartype, interval = chart_from_filename(path)
             rows, header = read_rows(path, ORDERS_HEADER, "R/T", stats)
@@ -126,12 +138,16 @@ def load_orders(strategy, directories, recursive, stats):
     return orders_by_key, order_fields
 
 
-def collect(strategy, directories, recursive, pattern, first_field, known_header, out_name, stats):
-    """Concatenate every <strategy>-*-<pattern> file into one CSV, adding Symbol/BarType/Interval from the file name."""
-    all_rows, fields = [], ["Symbol", "BarType", "Interval"]
+def collect(strategy: str, directories: list[str], recursive: bool, pattern: str, first_field: str,
+            known_header: list[str], out_name: str, stats: ReadStats, out_dir: str) -> int:
+    """Concatenate every <strategy>-*-<pattern> file into one CSV, adding Symbol/BarType/Interval from the file name.
+
+    Returns the number of rows written (0 = no file found, nothing written)."""
+    all_rows: list[LogRow] = []
+    fields = ["Symbol", "BarType", "Interval"]
     for directory in directories:
         for path in find_csv_files(directory, f"{strategy}-*-{pattern}", recursive):
-            if os.path.basename(path).lower() == f"{strategy}-signal-params.csv".lower():
+            if os.path.basename(path).lower() == f"{strategy}{LogSuffix.SIGNAL_PARAMS}".lower():
                 symbol, bartype, interval = "ALL", "", ""  # FIX-M8: one shared params file for every chart
             else:
                 symbol, bartype, interval = chart_from_filename(path)
@@ -146,16 +162,18 @@ def collect(strategy, directories, recursive, pattern, first_field, known_header
     if not all_rows:
         return 0
     fields.append("SourceFile")
-    with open(os.path.join(OUT_DIR, f"{strategy}-{out_name}"), "w", newline="", encoding="utf-8") as f:
+    with open(os.path.join(out_dir, f"{strategy}-{out_name}"), "w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=fields, extrasaction="ignore"); w.writeheader(); w.writerows(all_rows)
     return len(all_rows)
-def process_strategy(strategy, recursive=False, directories=None):
-    directories = directories or [LOG_SIGNAL_DIR]
-    stats = {"files_without_header": []}
+
+
+def process_strategy(strategy: str, directories: list[str], out_dir: str, recursive: bool = False) -> None:
+    """Writes <strategy>-trade-order-merge.csv plus the collected -legs, -signals and -params CSVs, then a match report."""
+    stats: ReadStats = {"files_without_header": []}
     orders_by_key, order_fields = load_orders(strategy, directories, recursive, stats)
     trade_files = []
     for directory in directories:
-        trade_files.extend(find_csv_files(directory, f"{strategy}-*-trades.csv", recursive))
+        trade_files.extend(find_csv_files(directory, f"{strategy}-*{LogSuffix.TRADES}", recursive))
     if not trade_files:
         print(f"No trade files found for strategy {strategy}")
         return
@@ -181,19 +199,23 @@ def process_strategy(strategy, recursive=False, directories=None):
                 merged_rows.append((trade_row if index == 0 else {}, order_row))
 
 
-    output_fields = trade_fields + ["BarType", "Interval"] + [f"order_{field}" for field in order_fields]
-    output_path = os.path.join(OUT_DIR, f"{strategy}-trade-order-merge.csv")
+    order_prefix = ColumnPrefix.ORDER.value
+    output_fields = trade_fields + ["BarType", "Interval"] + [f"{order_prefix}{field}" for field in order_fields]
+    output_path = os.path.join(out_dir, f"{strategy}{LogSuffix.TRADE_ORDER_MERGE}")
     with open(output_path, "w", newline="", encoding="utf-8") as output_file:
         writer = csv.DictWriter(output_file, fieldnames=output_fields, extrasaction="ignore")
         writer.writeheader()
         for trade_row, order_row in merged_rows:
             output_row = dict(trade_row)
-            output_row.update({f"order_{field}": value for field, value in order_row.items()})
+            output_row.update({f"{order_prefix}{field}": value for field, value in order_row.items()})
             writer.writerow(output_row)
 
-    n_legs = collect(strategy, directories, recursive, "legs.csv", "Symbol", [], "legs.csv", stats)
-    n_sig = collect(strategy, directories, recursive, "signals.csv", "BarDate", SIGNALS_HEADER, "signals.csv", stats)
-    n_par = collect(strategy, directories, recursive, "params.csv", "Name", ["Name", "Value"], "params.csv", stats)
+    legs = LogSuffix.LEGS.removeprefix("-")        # "legs.csv"
+    signals = LogSuffix.SIGNALS.removeprefix("-")  # "signals.csv"
+    params = LogSuffix.PARAMS.removeprefix("-")    # "params.csv"
+    n_legs = collect(strategy, directories, recursive, legs, "Symbol", [], legs, stats, out_dir)
+    n_sig = collect(strategy, directories, recursive, signals, "BarDate", SIGNALS_HEADER, signals, stats, out_dir)
+    n_par = collect(strategy, directories, recursive, params, "Name", ["Name", "Value"], params, stats, out_dir)
     n_trades = len({id(t) for t, _ in merged_rows if t})
     unused = [k for k in orders_by_key if k not in used_keys and k[4] not in ("", "0")]
     print(f"{strategy}: wrote {len(merged_rows)} merged rows to {output_path}")
@@ -208,19 +230,23 @@ def process_strategy(strategy, recursive=False, directories=None):
     print(f"  legs rows: {n_legs}, strategy signal rows: {n_sig}, strategy params rows: {n_par}")
 
 
-if __name__ == "__main__":
+def main() -> None:
+    """Merge trades with orders for every configured strategy."""
+    config = ConfigLoader.load_or_exit()
     args = parse_args()
-    if args.signal_dir:
-        LOG_SIGNAL_DIR = args.signal_dir
-    if args.out_dir:
-        OUT_DIR = args.out_dir
+    log_signal_dir = args.signal_dir or str(config.paths.log_signal_dir)
+    out_dir = args.out_dir or str(config.paths.out_dir)
     if args.extra_dir:
-        LOG_SIGNAL_DIR = os.path.join(LOG_SIGNAL_DIR, args.extra_dir)
+        log_signal_dir = os.path.join(log_signal_dir, args.extra_dir)
     folders = [folder.strip() for folder in args.folders.split(",")] if args.folders else []
     if any(not folder for folder in folders):
         raise SystemExit("--folders must contain a comma-separated list of non-empty folder names.")
-    signal_dirs = [os.path.join(LOG_SIGNAL_DIR, folder) for folder in folders] or [LOG_SIGNAL_DIR]
-    os.makedirs(OUT_DIR, exist_ok=True)
-    for strategy_name in STRATEGIES:
-        process_strategy(strategy_name, recursive=args.recursive, directories=signal_dirs)
+    signal_dirs = [os.path.join(log_signal_dir, folder) for folder in folders] or [log_signal_dir]
+    os.makedirs(out_dir, exist_ok=True)
+    for strategy_name in config.strategy_names:
+        process_strategy(strategy_name, signal_dirs, out_dir, recursive=args.recursive)
     print("Done")
+
+
+if __name__ == "__main__":
+    main()

@@ -24,21 +24,25 @@ Output:
     OR optional CSV summary (legacy)
 
 All raw CSV column names live in the shared `Column` enum
-(optimizer_constants.py). All the core logic here is consolidated into the
+(log_schema.py). All the core logic here is consolidated into the
 `PerformanceReportGenerator` class.
 """
 
 import sys
 import argparse
-from enum import Enum
+from collections.abc import Iterable
+from enum import StrEnum
+from typing import Any
 
 import pandas as pd
 import numpy as np
 from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill
 from openpyxl.utils.dataframe import dataframe_to_rows
+from openpyxl.worksheet.worksheet import Worksheet
 
-from optimizer_constants import Column, PROFIT_HIT_COL, existing_file
+from log_schema import Column
+from optimizer_constants import PROFIT_HIT_COL, existing_file
 
 
 # ============================================================================
@@ -47,7 +51,8 @@ from optimizer_constants import Column, PROFIT_HIT_COL, existing_file
 # this file since these are report-internal, not part of the shared CSV
 # schema.
 # ============================================================================
-class WorkingColumn(str, Enum):
+class WorkingColumn(StrEnum):
+    """Columns derived by load_trades (not present in the merged CSV)."""
     ENTRY_DT = "EntryDT"
     EXIT_DT = "ExitDT"
     PL = "PL"
@@ -63,8 +68,9 @@ class WorkingColumn(str, Enum):
 # the multi-sheet Excel report.
 # ============================================================================
 class PerformanceReportGenerator:
+    """Computes performance metrics of a merged trade CSV and prints them or writes them to Excel."""
 
-    def __init__(self, strategy_name: str = None):
+    def __init__(self, strategy_name: str | None = None) -> None:
         self.strategy_name = strategy_name
 
     # ------------------------------------------------------------------
@@ -72,6 +78,7 @@ class PerformanceReportGenerator:
     # ------------------------------------------------------------------
     @staticmethod
     def load_trades(csv_path: str) -> pd.DataFrame:
+        """The merged trade CSV with parsed entry/exit times and the derived PL / IsLong / Win columns."""
         df = pd.read_csv(csv_path)
         df.columns = [c.strip() for c in df.columns]
 
@@ -110,8 +117,9 @@ class PerformanceReportGenerator:
         return df
 
     @staticmethod
-    def filter_trades(df: pd.DataFrame, direction: str = "both", symbol: str = None,
-                       start: str = None, end: str = None) -> pd.DataFrame:
+    def filter_trades(df: pd.DataFrame, direction: str = "both", symbol: str | None = None,
+                       start: str | None = None, end: str | None = None) -> pd.DataFrame:
+        """Trades of one direction ("long", "short", "both"), symbol and entry-date range (mm/dd/yyyy, inclusive)."""
         if direction == "long":
             df = df[df[WorkingColumn.IS_LONG.value]]
         elif direction == "short":
@@ -137,7 +145,7 @@ class PerformanceReportGenerator:
         return pl_series.cumsum()
 
     @staticmethod
-    def calc_drawdown(equity: pd.Series) -> tuple:
+    def calc_drawdown(equity: pd.Series) -> tuple[pd.Series, float, int]:
         """Returns drawdown series, max drawdown value, and max drawdown duration (bars)."""
         roll_max = equity.cummax()
         dd = equity - roll_max                 # always <= 0
@@ -172,12 +180,14 @@ class PerformanceReportGenerator:
 
     @staticmethod
     def calc_profit_factor(pl_series: pd.Series) -> float:
+        """Gross profit / gross loss; inf when there is no loss."""
         gross_win = pl_series[pl_series > 0].sum()
         gross_loss = abs(pl_series[pl_series < 0].sum())
         return gross_win / gross_loss if gross_loss > 0 else np.inf
 
     @staticmethod
     def calc_expectancy(pl_series: pd.Series) -> float:
+        """Win rate * average win + loss rate * average loss (0 for an empty series)."""
         wins = pl_series[pl_series > 0]
         losses = pl_series[pl_series < 0]
         wr = len(wins) / len(pl_series) if len(pl_series) > 0 else 0
@@ -202,7 +212,7 @@ class PerformanceReportGenerator:
         return np.nan
 
     @staticmethod
-    def calc_consecutive(win_series) -> tuple:
+    def calc_consecutive(win_series: Iterable[bool]) -> tuple[int, int]:
         """Max consecutive wins and losses."""
         max_w = max_l = cur_w = cur_l = 0
         for w in win_series:
@@ -218,6 +228,7 @@ class PerformanceReportGenerator:
 
     @staticmethod
     def exit_breakdown(df: pd.DataFrame) -> pd.DataFrame:
+        """Count, total and average P/L and win rate per exit name, most frequent first."""
         return df.groupby(Column.EXIT_NAME.value).agg(
             Count=(WorkingColumn.PL.value, "size"),
             TotalPL=(WorkingColumn.PL.value, "sum"),
@@ -227,6 +238,7 @@ class PerformanceReportGenerator:
 
     @staticmethod
     def daily_stats(df: pd.DataFrame) -> pd.DataFrame:
+        """Trades, total P/L and win rate per entry date."""
         df2 = df.copy()
         df2[WorkingColumn.DATE.value] = df2[WorkingColumn.ENTRY_DT.value].dt.date
         return df2.groupby(WorkingColumn.DATE.value).agg(
@@ -237,6 +249,7 @@ class PerformanceReportGenerator:
 
     @staticmethod
     def symbol_stats(df: pd.DataFrame) -> pd.DataFrame:
+        """Trades, total and average P/L and win rate per symbol, best total first."""
         return df.groupby(Column.SYMBOL.value).agg(
             Trades=(WorkingColumn.PL.value, "size"),
             TotalPL=(WorkingColumn.PL.value, "sum"),
@@ -248,11 +261,13 @@ class PerformanceReportGenerator:
     # Formatting helpers
     # ------------------------------------------------------------------
     @staticmethod
-    def hr(char: str = "\u2500", width: int = 64):
+    def hr(char: str = "\u2500", width: int = 64) -> None:
+        """Prints a horizontal rule."""
         print(char * width)
 
     @staticmethod
-    def fmt(val, prefix: str = "$", decimals: int = 2) -> str:
+    def fmt(val: float, prefix: str = "$", decimals: int = 2) -> str:
+        """Number with thousands separators and `prefix`; "N/A" for NaN and "\u221e" for inf."""
         if pd.isna(val):
             return "N/A"
         if val == np.inf:
@@ -260,13 +275,15 @@ class PerformanceReportGenerator:
         return f"{prefix}{val:,.{decimals}f}" if prefix else f"{val:.{decimals}f}"
 
     @staticmethod
-    def pct(val) -> str:
+    def pct(val: float) -> str:
+        """Fraction as a percentage with one decimal; "N/A" for NaN."""
         return "N/A" if pd.isna(val) else f"{val*100:.1f}%"
 
     # ------------------------------------------------------------------
     # Console report
     # ------------------------------------------------------------------
-    def print_report(self, df: pd.DataFrame, strategy_name: str) -> dict:
+    def print_report(self, df: pd.DataFrame, strategy_name: str) -> dict[str, Any]:
+        """Prints the console report and returns its headline figures (used for the legacy --output CSV)."""
         pl = df[WorkingColumn.PL.value]
         wins = df[df[WorkingColumn.WIN.value]]
         losses = df[~df[WorkingColumn.WIN.value]]
@@ -399,7 +416,7 @@ class PerformanceReportGenerator:
     # ------------------------------------------------------------------
     # Excel report
     # ------------------------------------------------------------------
-    def _write_trade_summary_sheet(self, ws, df: pd.DataFrame) -> None:
+    def _write_trade_summary_sheet(self, ws: Worksheet, df: pd.DataFrame) -> None:
         """Writes a full Trade-Summary-style sheet (5 sections: Trade Summary,
         Trade Count, Win/Loss Detail, Drawdown & Capital, Risk-Adjusted
         Metrics) into the given worksheet, computed from the given (already
@@ -426,7 +443,8 @@ class PerformanceReportGenerator:
 
         row = 1
 
-        def add_section(title, start_row):
+        def add_section(title: str, start_row: int) -> int:
+            """Writes a bold, shaded section title; returns the next row."""
             ws[f"A{start_row}"] = title
             ws[f"A{start_row}"].font = Font(bold=True, size=12)
             ws[f"A{start_row}"].fill = PatternFill(start_color="CCCCCC", end_color="CCCCCC", fill_type="solid")
@@ -528,7 +546,7 @@ class PerformanceReportGenerator:
             })
         return pd.DataFrame(rows).set_index("Interval").sort_index()
 
-    def create_excel_report(self, df: pd.DataFrame, strategy_name: str, output_path: str):
+    def create_excel_report(self, df: pd.DataFrame, strategy_name: str, output_path: str) -> None:
         """Create an Excel workbook with:
           - Trade Summary: Key metrics and statistics (all trades)
           - Daily Performance: Daily P/L and win rates
@@ -643,7 +661,8 @@ class PerformanceReportGenerator:
         wb.save(output_path)
 
 
-def parse_args():
+def parse_args() -> argparse.Namespace:
+    """Command-line arguments of the report."""
     p = argparse.ArgumentParser(description="ATS Performance Report")
     p.add_argument("csv_file", type=existing_file, help="Path to merged trade CSV")
     p.add_argument("--strategy", default=None, help="Strategy name override")
@@ -657,7 +676,8 @@ def parse_args():
     return p.parse_args()
 
 
-def main():
+def main() -> None:
+    """Print the performance report of one merged trade CSV and optionally save it to Excel / CSV."""
     args = parse_args()
     generator = PerformanceReportGenerator(strategy_name=args.strategy)
 

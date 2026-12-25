@@ -53,7 +53,8 @@ import argparse
 import json
 import sys
 from dataclasses import dataclass, asdict
-from typing import Optional
+from collections.abc import Callable, Iterator
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -65,28 +66,33 @@ except ImportError:
     print("This script requires optuna: pip install optuna --break-system-packages", file=sys.stderr)
     raise
 
+from log_schema import Column
 from optimizer_constants import (
-    Column, MIN_N_DEFAULT, PROFIT_HIT_COL, NON_PARAM_COLUMNS,
-    STRATEGY_PARAM_COLUMNS, TradeDataLoader, ColumnSelector, EntryPathAnalyzer,
-    strategy_from_csv_path, existing_file,
+    PROFIT_HIT_COL, NON_PARAM_COLUMNS, TradeDataLoader, ColumnSelector, EntryPathAnalyzer,
+    existing_file,
 )
+from settings import ConfigLoader
 
 
 @dataclass
 class FilterClause:
+    """One threshold condition of a filter: `param` >= or <= `threshold`."""
+
     param: str
     direction: str   # "ge" or "le"
     threshold: float
 
-    def __str__(self):
+    def __str__(self) -> str:
         sym = ">=" if self.direction == "ge" else "<="
         return f"{self.param}{sym}{self.threshold:g}"
 
 
 @dataclass
 class OptimizationResult:
+    """Best filter found for one direction, with its train and held-out test performance."""
+
     direction_label: str          # "long" / "short"
-    clauses: list                  # list[FilterClause]
+    clauses: list[FilterClause]
     total_train_n: int             # full training window size (before any filter)
     total_test_n: int              # full held-out test window size (before any filter)
     train_n: int                   # trades matching the found filter, within training window
@@ -99,7 +105,7 @@ class OptimizationResult:
     baseline_train_expectancy: float
     baseline_test_expectancy: float
     n_trials_run: int
-    warning: Optional[str] = None
+    warning: str | None = None
 
 
 # ============================================================================
@@ -109,10 +115,10 @@ class OptimizationResult:
 # training), the search itself, and entry-path stratification.
 # ============================================================================
 class BayesianThresholdOptimizer:
+    """Optuna (TPE) search for a joint threshold filter over several parameters, judged on a held-out test window."""
 
-    def __init__(self, min_n: int = MIN_N_DEFAULT, n_trials: int = 1000,
-                 test_fraction: float = 0.25, cv_folds: int = 1, seed: int = 42,
-                 warm_start: bool = False):
+    def __init__(self, min_n: int, n_trials: int, test_fraction: float, cv_folds: int, seed: int,
+                 warm_start: bool = False) -> None:
         self.min_n = min_n
         self.n_trials = n_trials
         self.test_fraction = test_fraction
@@ -125,21 +131,25 @@ class BayesianThresholdOptimizer:
     # ------------------------------------------------------------------
     @staticmethod
     def load_trades(csv_path: str) -> pd.DataFrame:
+        """The merged trade CSV sorted by EntryDate (needed for the chronological split)."""
         return TradeDataLoader.load_trades(csv_path, sort_by_entry_date=True)
 
     @staticmethod
-    def split_by_direction(df: pd.DataFrame) -> tuple:
+    def split_by_direction(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
+        """(long trades, short trades), each reset-indexed."""
         return TradeDataLoader.split_by_direction(df)
 
     @staticmethod
-    def get_param_columns(df: pd.DataFrame, explicit: Optional[list] = None) -> list:
+    def get_param_columns(df: pd.DataFrame, explicit: list[str] | None = None) -> list[str]:
+        """`explicit` columns (validated) or the auto-detected continuous parameters."""
         return ColumnSelector.get_param_columns(df, explicit=explicit, non_param_columns=NON_PARAM_COLUMNS,
                                                  exclude_boolean_flags=True, min_unique=3)
 
     # ------------------------------------------------------------------
     # Train/test split & cross-validation folds
     # ------------------------------------------------------------------
-    def chronological_split(self, d: pd.DataFrame) -> tuple:
+    def chronological_split(self, d: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
+        """(train, test): the last `test_fraction` of the (date-sorted) trades is the test window."""
         n = len(d)
         if self.test_fraction <= 0:
             # test_fraction=0 means "no held-out split -- use everything for
@@ -155,7 +165,8 @@ class BayesianThresholdOptimizer:
         return d.iloc[:n_train].reset_index(drop=True), d.iloc[n_train:].reset_index(drop=True)
 
     @staticmethod
-    def kfold_indices(n: int, k: int, seed: int = 42):
+    def kfold_indices(n: int, k: int, seed: int) -> Iterator[tuple[np.ndarray, np.ndarray]]:
+        """(train indices, validation indices) for each of `k` shuffled folds of range(n)."""
         rng = np.random.RandomState(seed)
         idx = np.arange(n)
         rng.shuffle(idx)
@@ -166,7 +177,8 @@ class BayesianThresholdOptimizer:
             yield train_idx, val_idx
 
     @staticmethod
-    def apply_clauses(d: pd.DataFrame, clauses: list) -> pd.Series:
+    def apply_clauses(d: pd.DataFrame, clauses: list[FilterClause]) -> pd.Series:
+        """Boolean mask of the trades that pass every clause."""
         mask = pd.Series(True, index=d.index)
         for c in clauses:
             col = d[c.param]
@@ -177,7 +189,9 @@ class BayesianThresholdOptimizer:
     # Optuna objective & search
     # ------------------------------------------------------------------
     @staticmethod
-    def searchable_param_data(train_df: pd.DataFrame, params: list) -> tuple:
+    def searchable_param_data(train_df: pd.DataFrame,
+                              params: list[str]) -> tuple[dict[str, np.ndarray], dict[str, tuple[float, float]]]:
+        """({param: values}, {param: (min, max)}) for the params with at least two distinct finite values."""
         param_arrays = {}
         param_ranges = {}
         for param in params:
@@ -192,7 +206,8 @@ class BayesianThresholdOptimizer:
             param_ranges[param] = (lo, hi)
         return param_arrays, param_ranges
 
-    def make_objective(self, train_df: pd.DataFrame, params: list):
+    def make_objective(self, train_df: pd.DataFrame, params: list[str]) -> Callable[[optuna.Trial], float]:
+        """Optuna objective: training expectancy of the trial's filter (mean over folds when cv_folds > 1)."""
         pl = train_df[Column.PROFIT_LOSS.value].to_numpy(dtype=float)
         param_arrays, param_ranges = self.searchable_param_data(train_df, params)
         searchable_params = list(param_ranges)
@@ -200,7 +215,8 @@ class BayesianThresholdOptimizer:
 
         fold_splits = list(self.kfold_indices(n, self.cv_folds, self.seed)) if self.cv_folds > 1 else None
 
-        def build_mask(trial, idx=None) -> np.ndarray:
+        def build_mask(trial: optuna.Trial, idx: np.ndarray | None = None) -> np.ndarray:
+            """Mask of the trial's filter over the training rows (restricted to `idx` when given)."""
             if idx is None:
                 mask = np.ones(n, dtype=bool)
             else:
@@ -219,7 +235,8 @@ class BayesianThresholdOptimizer:
                     mask &= (vals <= thresh)
             return mask
 
-        def objective(trial):
+        def objective(trial: optuna.Trial) -> float:
+            """Expectancy to maximise; heavily penalised when fewer than min_n trades pass."""
             if fold_splits is None:
                 mask = build_mask(trial)
                 cnt = int(mask.sum())
@@ -244,7 +261,8 @@ class BayesianThresholdOptimizer:
         return objective
 
     @staticmethod
-    def clauses_from_trial(trial_params: dict, params: list) -> list:
+    def clauses_from_trial(trial_params: dict[str, Any], params: list[str]) -> list[FilterClause]:
+        """The FilterClauses a finished trial chose (parameters set to 'none' are left out)."""
         clauses = []
         for p in params:
             choice = trial_params.get(f"{p}__dir")
@@ -256,8 +274,9 @@ class BayesianThresholdOptimizer:
             clauses.append(FilterClause(param=p, direction=choice, threshold=float(thresh)))
         return clauses
 
-    def optimize_direction(self, df: pd.DataFrame, label: str, params: list,
+    def optimize_direction(self, df: pd.DataFrame, label: str, params: list[str],
                             seed_offset: int = 0) -> OptimizationResult:
+        """Search the best filter on the training window and evaluate it on the test window. O(n_trials * n)."""
         train_df, test_df = self.chronological_split(df)
         baseline_train_exp = float(train_df[Column.PROFIT_LOSS.value].mean()) if len(train_df) else float("nan")
         baseline_test_exp = float(test_df[Column.PROFIT_LOSS.value].mean()) if len(test_df) else float("nan")
@@ -343,6 +362,7 @@ class BayesianThresholdOptimizer:
     # Result formatting
     # ------------------------------------------------------------------
     def print_result(self, r: OptimizationResult) -> None:
+        """Prints one direction's result next to its baseline."""
         print(f"\n{'='*72}")
         print(f" {r.direction_label.upper()}")
         print(f"{'='*72}")
@@ -384,28 +404,35 @@ class BayesianThresholdOptimizer:
             print(f"\n  WARNING: {r.warning}")
 
 
-def main():
+def main() -> None:
+    """Run the Bayesian threshold search on one merged trade CSV and print / write the report."""
+    config = ConfigLoader.load_or_exit()
+    settings = config.optimizer
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("csv_path", type=existing_file, help="Path to the merged trade CSV")
-    ap.add_argument("--min-n", type=int, default=MIN_N_DEFAULT,
-                    help=f"Minimum trades required in any filtered subset (default {MIN_N_DEFAULT})")
-    ap.add_argument("--n-trials", type=int, default=1000,
-                    help="Number of Optuna trials per direction (default 1000)")
-    ap.add_argument("--test-fraction", type=float, default=0.25,
-                    help="Fraction of trades (chronologically last) held out as the test set (default 0.25)")
-    ap.add_argument("--cv-folds", type=int, default=1,
-                    help="If > 1, cross-validate the objective across this many folds of the "
-                         "training data instead of using raw training expectancy (default 1 = off)")
+    ap.add_argument("--min-n", type=int, default=settings.min_n,
+                    help=f"Minimum trades required in any filtered subset (default {settings.min_n})")
+    ap.add_argument("--n-trials", type=int, default=settings.optuna.n_trials,
+                    help=f"Number of Optuna trials per direction (default {settings.optuna.n_trials})")
+    ap.add_argument("--test-fraction", type=float, default=settings.test_fraction,
+                    help=f"Fraction of trades (chronologically last) held out as the test set "
+                         f"(default {settings.test_fraction})")
+    ap.add_argument("--cv-folds", type=int, default=settings.optuna.cv_folds,
+                    help=f"If > 1, cross-validate the objective across this many folds of the "
+                         f"training data instead of using raw training expectancy "
+                         f"(default {settings.optuna.cv_folds}; 1 = off)")
     ap.add_argument("--params", default=None,
                     help="Comma-separated list of parameter columns to search over "
                          "(default: auto-detect all numeric ind_* columns)")
     ap.add_argument("--direction", choices=["long", "short"], default=None,
                     help="Restrict optimization to only long or short trades (default: optimize both directions)")
-    ap.add_argument("--seed", type=int, default=42, help="Random seed for reproducibility")
+    ap.add_argument("--seed", type=int, default=settings.seed,
+                    help=f"Random seed for reproducibility (default {settings.seed})")
     ap.add_argument("--warm-start", action="store_true",
                     help="Seed the Optuna study with historical trade rows as warm-start trials (LLM/agentic use case)")
     ap.add_argument("--output", default=None, help="Optional path to write the full JSON report")
     EntryPathAnalyzer.add_cli_args(ap)
+    ConfigLoader.add_env_argument(ap)
     args = ap.parse_args()
 
     opt = BayesianThresholdOptimizer(min_n=args.min_n, n_trials=args.n_trials,
@@ -415,9 +442,9 @@ def main():
     df = opt.load_trades(args.csv_path)
     explicit_params = [p.strip() for p in args.params.split(",")] if args.params else None
     if explicit_params is None:
-        strategy = strategy_from_csv_path(args.csv_path)
+        strategy = config.strategy_for_file(args.csv_path)
         if strategy:
-            explicit_params = STRATEGY_PARAM_COLUMNS[strategy]
+            explicit_params = config.param_columns(strategy)
     params = opt.get_param_columns(df, explicit_params)
 
     long_df, short_df = opt.split_by_direction(df)
@@ -439,7 +466,8 @@ def main():
         print(f"  Entry-path stratification ON: pattern_col={path_cfg['pattern_col']} "
               f"(>= {path_cfg['min_pattern']}), cvd_col={path_cfg['cvd_col']} (>= {path_cfg['min_cvd']})")
 
-    def run_one(sub_df: pd.DataFrame, label: str, seed_offset: int, use_params: list) -> OptimizationResult:
+    def run_one(sub_df: pd.DataFrame, label: str, seed_offset: int, use_params: list[str]) -> OptimizationResult:
+        """Optimize and print one subset of trades."""
         r = opt.optimize_direction(sub_df, label, use_params, seed_offset)
         opt.print_result(r)
         return r

@@ -13,13 +13,15 @@ It never changes an input file.
 
 ## Daily use
 
-Run it after the close, when the day's logs are complete. **No `--split` is needed.**
+Run it after the close, when the day's logs are complete. **No `--split` is needed.** `optimize.bat` runs it for all three strategies.
 
 ```
-C:\Invest\repo\fin_utils\.venv\Scripts\python.exe C:\Invest\repo\fin_utils\src\optimizer\analyze_signals.py --logs C:\Invest\logs\ind --strategy AtsFastReversal --out C:\Invest\logs\merged --extra-dir 1222
-C:\Invest\repo\fin_utils\.venv\Scripts\python.exe C:\Invest\repo\fin_utils\src\optimizer\analyze_signals.py --logs C:\Invest\logs\ind --strategy AtsSlowReversal --out C:\Invest\logs\merged --extra-dir 1222
-C:\Invest\repo\fin_utils\.venv\Scripts\python.exe C:\Invest\repo\fin_utils\src\optimizer\analyze_signals.py --logs C:\Invest\logs\ind --strategy AtsTrendAcceleration --out C:\Invest\logs\merged --extra-dir 1222
+C:\Invest\repo\fin_utils\.venv\Scripts\python.exe C:\Invest\repo\fin_utils\src\optimizer\analyze_signals.py --strategy AtsFastReversal --extra-dir 1222
+C:\Invest\repo\fin_utils\.venv\Scripts\python.exe C:\Invest\repo\fin_utils\src\optimizer\analyze_signals.py --strategy AtsSlowReversal --extra-dir 1222
+C:\Invest\repo\fin_utils\.venv\Scripts\python.exe C:\Invest\repo\fin_utils\src\optimizer\analyze_signals.py --strategy AtsTrendAcceleration --extra-dir 1222
 ```
+
+The log and output folders come from `[paths]` in `src\optimizer\config\config.toml`, the same as for `merge_trades.py`: the logs are read from `log_ind_dir` (`C:\Invest\logs\ind`) and the results go to `out_dir` (`C:\Invest\logs\merged`). Give `--logs DIR` or `--out DIR` only to use other folders for one run.
 
 ### Before you run it
 
@@ -71,7 +73,7 @@ Then open `<Strategy>-by_interval.csv` and compare `sim_net` for 10 and 20 ticks
 **Use a fixed `--split` when you choose limits or compare two runs.** The automatic date moves as you add days, so the train and test numbers of two runs aren't comparable. For example:
 
 ```
-... analyze_signals.py --logs C:\Invest\logs\ind --strategy AtsTrendAcceleration --split 20261005 --out C:\Invest\logs\merged --extra-dir 1222
+... analyze_signals.py --strategy AtsTrendAcceleration --split 20261005 --extra-dir 1222
 ```
 
 Don't split at the latest day (such as `--split 20261223`). That leaves only one day for the test.
@@ -83,7 +85,7 @@ Don't split at the latest day (such as `--split 20261223`). That leaves only one
 Run `merge_trades.py` and `merge_trade_and_orders.py` first, then add `--trades` and `--legs`:
 
 ```
-C:\Invest\repo\fin_utils\.venv\Scripts\python.exe C:\Invest\repo\fin_utils\src\optimizer\analyze_signals.py --logs C:\Invest\logs\ind --strategy AtsTrendAcceleration --out C:\Invest\logs\merged --extra-dir 1222 --trades C:\Invest\logs\merged\AtsTrendAcceleration-merged.csv --legs C:\Invest\logs\merged\AtsTrendAcceleration-legs.csv
+C:\Invest\repo\fin_utils\.venv\Scripts\python.exe C:\Invest\repo\fin_utils\src\optimizer\analyze_signals.py --strategy AtsTrendAcceleration --extra-dir 1222 --trades C:\Invest\logs\merged\AtsTrendAcceleration-merged.csv --legs C:\Invest\logs\merged\AtsTrendAcceleration-legs.csv
 ```
 
 The last lines show `Trades matched to a signal: X of Y`. X should be close to Y. If it isn't, the logs and the trades cover different days.
@@ -94,17 +96,18 @@ The last lines show `Trades matched to a signal: X of Y`. X should be close to Y
 
 | Option | Meaning | Default |
 |---|---|---|
-| `--logs DIR` | indicator log folder | required, unless you give a signals JSON |
+| `--logs DIR` | indicator log folder. Not allowed together with a signals JSON | `[paths] log_ind_dir` (`C:\Invest\logs\ind`) when no signals JSON is given |
 | `--strategy NAME` | `AtsFastReversal`, `AtsSlowReversal` or `AtsTrendAcceleration` | required |
-| `--out DIR` | output folder. **Files from the last run are overwritten** | `out` |
+| `--out DIR` | output folder. **Files from the last run are overwritten** | `[paths] out_dir` (`C:\Invest\logs\merged`) |
+| `--env NAME` | `dev` or `prod`: loads `config.<env>.toml` over `config.toml` | `ATS_ENV`, else `dev` |
 | `--extra-dir X [Y ...]` | more log folders: a full path or a folder name | none |
 | `--split YYYYMMDD` | first test day | the middle day |
 | `--trades FILE [FILE ...]` | merged trades file(s) | none |
 | `--legs FILE [FILE ...]` | legs file(s), for a breakdown by exit | none |
-| `--equity` | position size for the cost estimate | `20000` |
-| `--slippage` | slippage in dollars per share **and per side** | `0.01` |
-| `--sim-target`, `--sim-stop` | simple exit, in ATR | `2`, `1.5` |
-| `--horizon` | bars followed after each signal; the logs only guarantee 20 | `20` |
+| `--equity` | position size for the cost estimate | `20000` (`[reports.analyze_signals]`) |
+| `--slippage` | slippage in dollars per share **and per side** | `0.01` (`[reports.analyze_signals]`) |
+| `--sim-target`, `--sim-stop` | simple exit, in ATR | `2`, `1.5` (`[reports.analyze_signals]`) |
+| `--horizon` | bars followed after each signal; the logs only guarantee 20 | `20` (`[signals] horizon`) |
 | `-r` | also read **every** folder under `--logs` | off |
 
 `--extra-dir 1222` looks in `C:\Invest\logs\ind\1222`, then `C:\Invest\logs\1222\ind`, then `C:\Invest\logs\1222`. If none has logs for that strategy, the run stops and lists them.
@@ -201,14 +204,16 @@ In `cvd_grid.csv`, `join` shows how Speed and Acceleration are combined:
 | New files don't appear in `merged` | The run stopped with an error, so the files you see are old. Read the last line on the screen |
 | `invalid choice` | The strategy name is misspelled |
 | `--extra-dir 1223: no ... indicator logs in any of` | The folder doesn't exist or has no logs for that strategy. Check the paths listed |
-| `No ... indicator logs found under` | `--logs` points to the wrong folder |
+| `No ... indicator logs found under` | `--logs`, or `[paths] log_ind_dir` in `config.toml` when `--logs` isn't given, points to the wrong folder |
+| `give either --logs DIR or a signals JSON, not both` | Remove one of them |
+| `Invalid configuration (... problem(s))`, exit code 2 | `config.toml` (or `config.<env>.toml`, or an `ATS_*` variable) has an error. Every problem is listed |
 | `WARNING ... no params file` | See below |
 | Today's date is missing | No logs yet, or no setup with 20 bars after it |
 | `rules.csv` has blank ranges | Fewer than 8 signals, or fewer than 5 days or symbol-days |
 
 ### Missing params file
 
-Without a params file, the script uses limits written in its code. For **AtsFastReversal** the built-in entry rule is the **old** one (`C8 & C11 & C10 & C13`), not the current `C6 & C13`.
+Without a params file, the script uses the `fallback_limits` and `entry_rule` of `[strategies.<Name>]` in `config.toml`. For **AtsFastReversal** that fallback entry rule is the **old** one (`C8 & C11 & C10 & C13`), not the current `C6 & C13`.
 
 This happened with the 12/23 logs: the params files were only in the `1222` folder. For Fast, it changes:
 - the `Current rule` rows for that day;
@@ -216,7 +221,7 @@ This happened with the 12/23 logs: the params files were only in the `1222` fold
 
 `Signals fired (SignalSent)` is always right, because it comes from the log.
 
-Slow and TrendAcceleration weren't affected, because their built-in limits match the current settings. They would be if you changed an input.
+Slow and TrendAcceleration weren't affected, because their fallback limits match the current settings. They would be if you changed an input.
 
 ---
 
@@ -240,3 +245,4 @@ Slow and TrendAcceleration weren't affected, because their built-in limits match
 - `by_interval.csv`, `cvd_grid.csv` and `trades_scored.csv` are new.
 - `--extra-dir` and `--legs` were added.
 - File names now start with the strategy name.
+- `--logs` and `--out` default to `[paths] log_ind_dir` and `out_dir` in `config.toml`, like the other scripts. Before, `--logs` was required and `--out` defaulted to a local `out` folder.

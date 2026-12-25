@@ -1,3 +1,12 @@
+"""
+merge_trades.py -- merge each strategy's trades log with the indicator row of its signal bar.
+
+For every <Strategy>-*-trades.csv under [paths] log_signal_dir, the indicator row of the
+trade's signal bar (same symbol, date, interval and bar) is looked up in the indicator logs
+under [paths] log_ind_dir and appended with an ``ind_`` prefix. Writes <Strategy>-merged.csv
+and <Strategy>-missing-signal.csv (trades without an indicator row) to [paths] out_dir,
+going through [paths] temp_out_dir first so a failed run leaves the old outputs in place.
+"""
 import argparse
 import csv
 import glob
@@ -6,39 +15,39 @@ import shutil
 from datetime import datetime
 
 # Same folder: shared fix for logs whose non-signal rows are shifted one column.
-from build_signals import detect_shift, unshift, is_signal_value
-from optimizer_constants import STRATEGIES
+from build_signals import detect_shift, unshift, is_signal_value, SIDE_SUFFIXES
+from log_schema import ColumnPrefix, LogRow, LogSuffix
+from settings import ConfigLoader
 
-LOG_SIGNAL_DIR = r"C:\Invest\logs\signal"
-LOG_IND_DIR = r"C:\Invest\logs\ind"
-OUT_DIR = r"C:\Invest\logs\merged"
-TEMP_OUT_DIR = r"C:\Invest\logs\merged_tmp"
-
-os.makedirs(TEMP_OUT_DIR, exist_ok=True)
+IND = ColumnPrefix.IND.value
 
 
-def parse_args():
+def parse_args() -> argparse.Namespace:
+    """Command line of the script (paths come from config.toml)."""
     parser = argparse.ArgumentParser(description="Merge trade and indicator CSV files.")
     parser.add_argument(
         "-r",
         "--recursive",
         action="store_true",
-        help="Search for matching CSV files recursively under LOG_SIGNAL_DIR and LOG_IND_DIR.",
+        help="Search for matching CSV files recursively under [paths] log_signal_dir and log_ind_dir.",
     )
     parser.add_argument(
         "--extra-dir",
         "--extra_dir",
         dest="extra_dir",
-        help="Read the logs from this subdirectory of the signal and indicator directories. Output always goes to OUT_DIR.",
+        help="Read the logs from this subdirectory of the signal and indicator directories. "
+             "Output always goes to [paths] out_dir.",
     )
     parser.add_argument(
         "--folders",
         help="Comma-separated subdirectories under the signal and indicator directories.",
     )
+    ConfigLoader.add_env_argument(parser)
     return parser.parse_args()
 
 
-def find_csv_files(base_dir, filename_pattern, recursive=False):
+def find_csv_files(base_dir: str, filename_pattern: str, recursive: bool = False) -> list[str]:
+    """Sorted paths matching `filename_pattern` in `base_dir` (and below it when recursive); [] if missing."""
     if not os.path.isdir(base_dir):
         return []
     if recursive:
@@ -48,7 +57,8 @@ def find_csv_files(base_dir, filename_pattern, recursive=False):
     return sorted(glob.glob(pattern))
 
 
-def sanitize_fieldnames(fieldnames):
+def sanitize_fieldnames(fieldnames: list[str | None] | None) -> list[str]:
+    """Header names stripped of whitespace, without None / empty entries."""
     cleaned = []
     for f in fieldnames or []:
         if f is None:
@@ -59,7 +69,8 @@ def sanitize_fieldnames(fieldnames):
     return cleaned
 
 
-def norm_date_from_indicator(s):
+def norm_date_from_indicator(s: str | None) -> str:
+    """Indicator BarDate (YYYYMMDD, YYYY-MM-DD or YYYY/MM/DD) as YYYYMMDD; unparsable text is returned stripped."""
     s = (s or '').strip()
     for fmt in ("%Y%m%d", "%Y-%m-%d", "%Y/%m/%d"):
         try:
@@ -69,7 +80,8 @@ def norm_date_from_indicator(s):
     return s
 
 
-def norm_time_from_indicator(s):
+def norm_time_from_indicator(s: str | None) -> str:
+    """Indicator BarTime as HH:MM; unparsable text falls back to its first 5 characters."""
     s = (s or '').strip()
     for fmt in ("%H:%M:%S", "%H:%M", "%H%M"):
         try:
@@ -80,7 +92,8 @@ def norm_time_from_indicator(s):
     return s[:5]
 
 
-def norm_date_from_trade(s):
+def norm_date_from_trade(s: str | None) -> str:
+    """Trades-log EntryDate (MM/DD/YYYY, MM/DD/YY or YYYYMMDD) as YYYYMMDD; unparsable text is returned stripped."""
     s = (s or '').strip()
     for fmt in ("%m/%d/%Y", "%m/%d/%y", "%Y%m%d"):
         try:
@@ -90,7 +103,8 @@ def norm_date_from_trade(s):
     return s
 
 
-def has_trade_and_signal_fields(row):
+def has_trade_and_signal_fields(row: object) -> bool:
+    """True when a merged row holds at least one trade field and one signal field (rows without are dropped)."""
     if not isinstance(row, dict):
         return False
 
@@ -106,7 +120,8 @@ def has_trade_and_signal_fields(row):
     return has_trade and has_signal
 
 
-def norm_time_from_trade(s):
+def norm_time_from_trade(s: str | None) -> str:
+    """Trades-log time (HH:MM[:SS] or HHMM) as HH:MM; unparsable text falls back to its first 5 characters."""
     s = (s or '').strip()
     if ':' in s:
         for fmt in ("%H:%M:%S", "%H:%M"):
@@ -123,7 +138,7 @@ def norm_time_from_trade(s):
     return s[:5]
 
 
-def interval_from_name(fname):
+def interval_from_name(fname: str) -> str:
     """Bar interval from a log name: <Strategy>-<Symbol>-<BarType>-<Interval>-... (ChartName)."""
     parts = os.path.basename(fname).split('-')
     try:
@@ -132,28 +147,30 @@ def interval_from_name(fname):
         return ''
 
 
-def to_int(x):
+def to_int(x: str | None) -> int | None:
+    """Integer value of a numeric CSV cell such as '1' or '-1.0'; None when it is not numeric."""
     try:
         return int(float((x or '').strip()))
     except ValueError:
         return None
 
 
-def load_indicators(strategy, recursive=False, directories=None):
+def load_indicators(strategy: str, directories: list[str],
+                    recursive: bool = False) -> tuple[dict[tuple[str, str, str, str], LogRow], list[str]]:
     """One indicator row per signal, keyed (symbol, date, interval, bar).
 
     The row used is the LAST row of the signal bar that still shows the setup
     (BasicSetup == signal direction). The first tick of a bar often has CVD values of 0
     because they aren't published yet; later ticks have the real values.
     Only SignalSent == +1/-1 marks a signal. Old logs whose non-signal rows are written
-    one column off are detected per file and read back into the right fields."""
-    indicator_dirs = directories or [LOG_IND_DIR]
+    one column off are detected per file and read back into the right fields.
+    Returns ({(symbol, date, interval, bar): row}, indicator header). O(total rows)."""
     files = []
-    for directory in indicator_dirs:
+    for directory in directories:
         files.extend(find_csv_files(directory, f"{strategy}-*.csv", recursive=recursive))
-    files = [f for f in files if not f.lower().endswith(("-params.csv", "-trigger.csv"))]
-    fieldnames = None
-    bars = {}       # (symbol, date, interval, bar) -> rows in file order
+    files = [f for f in files if not f.lower().endswith(SIDE_SUFFIXES)]
+    fieldnames: list[str] | None = None
+    bars: dict[tuple[str, str, str, str], list[LogRow]] = {}  # (symbol, date, interval, bar) -> rows in file order
     stats = {"files": 0, "files_shifted": 0, "signals": 0, "values_from_later_row": 0}
     for f in files:
         fname = os.path.basename(f)
@@ -203,22 +220,23 @@ def load_indicators(strategy, recursive=False, directories=None):
     return indicators, (fieldnames or [])
 
 
-def process_strategy(strategy, recursive=False, signal_dirs=None, indicator_dirs=None):
+def process_strategy(strategy: str, signal_dirs: list[str], indicator_dirs: list[str], temp_out_dir: str,
+                     recursive: bool = False) -> None:
+    """Writes <strategy>-merged.csv (and -missing-signal.csv when some trades have no indicator row) to temp_out_dir."""
     indicators, ind_fields = load_indicators(
-        strategy, recursive=recursive, directories=indicator_dirs
+        strategy, indicator_dirs, recursive=recursive
     )
     # Fallback when a trade file name has no interval: (symbol, date, bar), only if unambiguous.
     by_no_interval = {}
     for (symbol, bdate, _interval, bnum), row in indicators.items():
         by_no_interval.setdefault((symbol, bdate, bnum), []).append(row)
-    trade_dirs = signal_dirs or [LOG_SIGNAL_DIR]
-    missing_out_path = os.path.join(TEMP_OUT_DIR, f"{strategy}-missing-signal.csv")
+    missing_out_path = os.path.join(temp_out_dir, f"{strategy}{LogSuffix.MISSING_SIGNAL}")
     if os.path.exists(missing_out_path):
         os.remove(missing_out_path)
     trade_files = []
-    for directory in trade_dirs:
+    for directory in signal_dirs:
         trade_files.extend(
-            find_csv_files(directory, f"{strategy}-*-trades.csv", recursive=recursive)
+            find_csv_files(directory, f"{strategy}-*{LogSuffix.TRADES}", recursive=recursive)
         )
     merged_rows = []
     missing_rows = []
@@ -250,11 +268,11 @@ def process_strategy(strategy, recursive=False, signal_dirs=None, indicator_dirs
                     for k, v in ind.items():
                         if k is None or not str(k).strip():
                             continue
-                        merged[f'ind_{k}'] = v
+                        merged[f'{IND}{k}'] = v
                 else:
                     # still add ind_ fields as empty to keep columns consistent
                     for k in sanitize_fieldnames(ind_fields):
-                        merged[f'ind_{k}'] = ''
+                        merged[f'{IND}{k}'] = ''
                     trade_row = {field: tro.get(field, '') for field in sanitize_fieldnames(trade_fields)}
                     missing_rows.append({"filename": fname, **trade_row})
                 merged_rows.append(merged)
@@ -265,10 +283,10 @@ def process_strategy(strategy, recursive=False, signal_dirs=None, indicator_dirs
     out_fields = sanitize_fieldnames(trade_fields)
     # ensure ind fields unique and in original order
     for f in sanitize_fieldnames(ind_fields):
-        pref = f'ind_{f}'
+        pref = f'{IND}{f}'
         if pref not in out_fields:
             out_fields.append(pref)
-    out_path = os.path.join(TEMP_OUT_DIR, f"{strategy}-merged.csv")
+    out_path = os.path.join(temp_out_dir, f"{strategy}{LogSuffix.MERGED}")
     with open(out_path, 'w', newline='', encoding='utf-8') as outfh:
         writer = csv.DictWriter(outfh, fieldnames=out_fields, extrasaction='ignore')
         writer.writeheader()
@@ -281,7 +299,6 @@ def process_strategy(strategy, recursive=False, signal_dirs=None, indicator_dirs
     print(f"Wrote {written} merged rows to {out_path}")
 
     if missing_rows:
-        missing_out_path = os.path.join(TEMP_OUT_DIR, f"{strategy}-missing-signal.csv")
         missing_fields = ['filename'] + sanitize_fieldnames(trade_fields)
         with open(missing_out_path, 'w', newline='', encoding='utf-8') as outfh:
             writer = csv.DictWriter(outfh, fieldnames=missing_fields, extrasaction='ignore')
@@ -291,33 +308,45 @@ def process_strategy(strategy, recursive=False, signal_dirs=None, indicator_dirs
         print(f"Wrote {len(missing_rows)} missing-indicator rows to {missing_out_path}")
 
 
-if __name__ == '__main__':
+def main() -> None:
+    """Merge every configured strategy, then move the results from temp_out_dir to out_dir."""
+    config = ConfigLoader.load_or_exit()
     args = parse_args()
+    log_signal_dir = str(config.paths.log_signal_dir)
+    log_ind_dir = str(config.paths.log_ind_dir)
+    out_dir = str(config.paths.out_dir)
+    temp_out_dir = str(config.paths.temp_out_dir)
     if args.extra_dir:
-        LOG_SIGNAL_DIR = os.path.join(LOG_SIGNAL_DIR, args.extra_dir)
-        LOG_IND_DIR = os.path.join(LOG_IND_DIR, args.extra_dir)
+        log_signal_dir = os.path.join(log_signal_dir, args.extra_dir)
+        log_ind_dir = os.path.join(log_ind_dir, args.extra_dir)
     folders = [folder.strip() for folder in args.folders.split(",")] if args.folders else []
     if any(not folder for folder in folders):
         raise SystemExit("--folders must contain a comma-separated list of non-empty folder names.")
-    signal_dirs = [os.path.join(LOG_SIGNAL_DIR, folder) for folder in folders] or [LOG_SIGNAL_DIR]
-    indicator_dirs = [os.path.join(LOG_IND_DIR, folder) for folder in folders] or [LOG_IND_DIR]
-    os.makedirs(OUT_DIR, exist_ok=True)
-    for s in STRATEGIES:
+    signal_dirs = [os.path.join(log_signal_dir, folder) for folder in folders] or [log_signal_dir]
+    indicator_dirs = [os.path.join(log_ind_dir, folder) for folder in folders] or [log_ind_dir]
+    os.makedirs(temp_out_dir, exist_ok=True)
+    os.makedirs(out_dir, exist_ok=True)
+    for s in config.strategy_names:
         process_strategy(
             s,
-            recursive=args.recursive,
             signal_dirs=signal_dirs,
             indicator_dirs=indicator_dirs,
+            temp_out_dir=temp_out_dir,
+            recursive=args.recursive,
         )
     # Move temp files to final location
-    for s in STRATEGIES:
-        for suffix in ["-merged.csv", "-missing-signal.csv"]:
-            src = os.path.join(TEMP_OUT_DIR, f"{s}{suffix}")
-            dst = os.path.join(OUT_DIR, f"{s}{suffix}")
+    for s in config.strategy_names:
+        for suffix in [LogSuffix.MERGED, LogSuffix.MISSING_SIGNAL]:
+            src = os.path.join(temp_out_dir, f"{s}{suffix}")
+            dst = os.path.join(out_dir, f"{s}{suffix}")
             if os.path.exists(src):
                 shutil.move(src, dst)
                 print(f"Moved {src} to {dst}")
-            elif suffix == "-missing-signal.csv" and os.path.exists(dst):
+            elif suffix == LogSuffix.MISSING_SIGNAL and os.path.exists(dst):
                 os.remove(dst)
                 print(f"Removed stale {dst}")
     print('Done')
+
+
+if __name__ == '__main__':
+    main()

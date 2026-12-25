@@ -1,7 +1,7 @@
 """
 optimizer_constants.py
 
-Shared constants, enums, and utility classes used across the entire ATS
+Shared non-tunable constants and utility classes used across the ATS
 parameter-optimization toolchain:
 
     ats_param_optimizer.py           -- GridSearchOptimizer
@@ -10,19 +10,21 @@ parameter-optimization toolchain:
     ats_entryscore_weight_optimizer.py -- ParameterOptimizer
     ats_performance_report.py        -- PerformanceReportGenerator
 
-Every script imports `Column` and whichever shared helper classes it needs
-from here rather than redefining its own copy, so a fix or CSV-schema change
-only has to be made once.
+Column names live in log_schema.Column. Strategy names, per-strategy parameter
+columns, EntryScore components and tuning defaults live in config/config.toml
+(loaded through the settings package).
 """
 
-from argparse import ArgumentTypeError
-from enum import Enum
+from argparse import ArgumentParser, ArgumentTypeError
+from collections.abc import Callable, Collection, Iterable
 from os.path import isfile
-from typing import Optional
+from typing import Any
 
 import numpy as np
 import pandas as pd
 import re
+
+from log_schema import Column, ColumnPrefix
 
 
 def existing_file(path: str) -> str:
@@ -31,189 +33,18 @@ def existing_file(path: str) -> str:
         raise ArgumentTypeError(f"input file does not exist: {path}")
     return path
 
-STRATEGIES = ["AtsSlowReversal", "AtsFastReversal","AtsTrendAcceleration"]
-
-# ============================================================================
-# Column enum -- every column name from the merged trade CSV, defined once.
-# (str, Enum) so members behave as plain strings everywhere a string is
-# expected (df[Column.PROFIT_LOSS], f"{Column.PROFIT_LOSS.value}", dict keys,
-# JSON, etc.) -- always use `.value` when interpolating into an f-string or
-# writing to JSON/dict keys, to get a clean string rather than an Enum repr.
-# ============================================================================
-class Column(str, Enum):
-    SYMBOL = "Symbol"
-    ENTRY_DATE = "EntryDate"
-    ENTRY_TIME = "EntryTime"
-    ENTRY_NAME = "EntryName"
-    ENTRY_PRICE = "EntryPrice"
-    EXIT_DATE = "ExitDate"
-    EXIT_TIME = "ExitTime"
-    EXIT_NAME = "ExitName"
-    EXIT_PRICE = "ExitPrice"
-    SHARES = "Shares"
-    PROFIT_LOSS = "Profit/Loss"
-    BAR_NUMBER = "BarNumber"
-    SIGNAL_BAR = "SignalBar"
-    R_T = "R/T"
-    IND_BAR_DATE = "ind_BarDate"
-    IND_BAR_TIME = "ind_BarTime"
-    IND_BAR_NUMBER = "ind_BarNumber"
-    IND_TICK = "ind_Tick"
-    IND_INTERVAL = "ind_Interval"
-    IND_SIGNAL_SENT = "ind_SignalSent"
-    IND_CVD_SPEED_PCT = "ind_CVDSpeedPct"
-    IND_CVD_DELTA_PCT = "ind_CVDDeltaPct"
-    IND_CVD_ACEL_PCT = "ind_CVDAcelPct"
-    IND_CVD_ACEL_PCT_1 = "ind_CVDAcelPct_1"
-    IND_DELTA_ATRS = "ind_DeltaATRs"
-    IND_AVG_ATR = "ind_AvgATR"
-    IND_BAR_ATR = "ind_BarATR"
-    IND_BAR_ATR_1 = "ind_BarATR_1"
-    IND_TREND_BAR_COUNT = "ind_TrendBarCount"
-    IND_ANGLE = "ind_Angle"
-    IND_PIP_SPEED = "ind_PipSpeed"
-    IND_PIP_SPEED_NORM = "ind_PipSpeedNorm"
-    IND_PIP_SPEED_ACEL = "ind_PipSpeedAcel"
-    IND_PIP_SPEED_ACEL_NORM = "ind_PipSpeedAcelNorm"
-    IND_ATRS_FROM_HMA = "ind_ATRsFromHma"
-    IND_ATRS_FROM_SLOW_HMA = "ind_ATRsFromSlowHma"
-    IND_DELTA_PIPS = "ind_DeltaPips"
-    IND_PATTERN_ENTRY_SCORE = "ind_PatternEntryScore"
-    IND_CVD_ENTRY_SCORE = "ind_CVDEntryScore"
-    IND_PIP_SPEED_TREND_PCT = "ind_PipSpeedTrendPct"
-    IND_HMA_GAP_STD_DEV = "ind_HMAGapStdDev"
-    IND_HMA_GAP_MEAN = "ind_HMAGapMean"
-    IND_HMA_GAP_CV = "ind_HMAGapCV"
-    IND_TWOBARTRUERANGEVAL = "ind_TwoBarTrueRangeVal"
-    IND_C1 = "ind_C1"
-    IND_C2 = "ind_C2"
-    IND_C3 = "ind_C3"
-    IND_C4 = "ind_C4"
-    IND_C5 = "ind_C5"
-    IND_C6 = "ind_C6"
-    IND_C7 = "ind_C7"
-    IND_C8 = "ind_C8"
-    IND_C9 = "ind_C9"
-    IND_C10 = "ind_C10"
-    IND_C11 = "ind_C11"
-    IND_C12 = "ind_C12"
-    IND_C13 = "ind_C13"
-    IND_C14 = "ind_C14"
-    IND_C15 = "ind_C15"
-    IND_C16 = "ind_C16"
-    IND_CLOSE = "ind_Close"
-    IND_R_T = "ind_R/T"
-    IND_COMPUTER_TIME = "ind_computertime"
-
-    @classmethod
-    def values(cls) -> list:
-        return [c.value for c in cls]
-
-
-# The Fast and Slow Reversal indicators share the same CSV header.
-REVERSAL_PARAM_COLUMNS = [
-    Column.IND_CVD_SPEED_PCT.value,
-    Column.IND_CVD_DELTA_PCT.value,
-    Column.IND_CVD_ACEL_PCT.value,
-    Column.IND_CVD_ACEL_PCT_1.value,
-    Column.IND_DELTA_ATRS.value,
-    Column.IND_AVG_ATR.value,
-    Column.IND_BAR_ATR.value,
-    Column.IND_TREND_BAR_COUNT.value,
-    Column.IND_ANGLE.value,
-    Column.IND_PIP_SPEED.value,
-    Column.IND_PIP_SPEED_NORM.value,
-    Column.IND_PIP_SPEED_ACEL.value,
-    Column.IND_PIP_SPEED_ACEL_NORM.value,
-    Column.IND_ATRS_FROM_HMA.value,
-    Column.IND_ATRS_FROM_SLOW_HMA.value,
-    Column.IND_DELTA_PIPS.value,
-    Column.IND_PIP_SPEED_TREND_PCT.value,
-    Column.IND_HMA_GAP_STD_DEV.value,
-    Column.IND_HMA_GAP_MEAN.value,
-    Column.IND_HMA_GAP_CV.value,
-]
-
-TREND_ACCELERATION_PARAM_COLUMNS = [
-     Column.IND_CVD_SPEED_PCT.value,
-     Column.IND_CVD_DELTA_PCT.value,
-     Column.IND_CVD_ACEL_PCT.value,
-     Column.IND_CVD_ACEL_PCT_1.value,
-     Column.IND_AVG_ATR.value,
-     Column.IND_BAR_ATR.value,
-     Column.IND_BAR_ATR_1.value,
-     Column.IND_TWOBARTRUERANGEVAL.value,
-     Column.IND_PIP_SPEED.value,
-     Column.IND_ATRS_FROM_HMA.value,
-]
-
-STRATEGY_PARAM_COLUMNS = {
-    "AtsFastReversal": REVERSAL_PARAM_COLUMNS,
-    "AtsSlowReversal": REVERSAL_PARAM_COLUMNS,
-    "AtsTrendAcceleration":TREND_ACCELERATION_PARAM_COLUMNS,
-}
-
-REVERSAL_ENTRY_SCORE_COMPONENTS = [
-    ("Speed flip (C5)", Column.IND_C5.value, "flag"),
-    ("PipSpeedTrendPct (C7)", Column.IND_C7.value, "flag"),
-    ("Bar formation (C14)", Column.IND_C14.value, "flag"),
-    ("Bar formation (C15)", Column.IND_C15.value, "flag"),
-    ("CVDSpeedPct (C6)", Column.IND_C6.value, "flag"),
-    ("CVD accel last 2 bars (C10)", Column.IND_C10.value, "flag"),
-    ("CVDDeltaPct confirms (C13)", Column.IND_C13.value, "flag"),
-    ("ATRsFromHma bar expansion (C11)", Column.IND_C11.value, "flag"),
-]
-
-DEFAULT_ENTRY_SCORE_COMPONENTS = [
-    ("Speed flip (C5)", Column.IND_C5.value, "flag"),
-    ("At least 1 CVD confirm (C6 Or C10)", (Column.IND_C6.value, Column.IND_C10.value), "or"),
-    ("Bar formation (C14)", Column.IND_C14.value, "flag"),
-    ("Bar formation (C15)", Column.IND_C15.value, "flag"),
-    ("CVDSpeedPct (C6)", Column.IND_C6.value, "flag"),
-    ("CVD accel last 2 bars (C10)", Column.IND_C10.value, "flag"),
-    ("CVDDeltaPct confirms (C13)", Column.IND_C13.value, "flag"),
-    ("ATRsFromHma bar expansion (C11)", Column.IND_C11.value, "flag"),
-]
-
-STRATEGY_COMPONENTS = {
-    "AtsFastReversal": REVERSAL_ENTRY_SCORE_COMPONENTS,
-    "AtsSlowReversal": REVERSAL_ENTRY_SCORE_COMPONENTS,
-    "AtsTrendAcceleration": [
-        ("Speed flip (C5)", Column.IND_C5.value, "flag"),
-        ("At least 1 CVD confirm (C6 Or C10)", (Column.IND_C6.value, Column.IND_C10.value), "or"),
-        ("CVDSpeedPct (C6)", Column.IND_C6.value, "flag"),
-        ("CVD accel last 2 bars (C10)", Column.IND_C10.value, "flag"),
-        ("CVDDeltaPct confirms (C13)", Column.IND_C13.value, "flag"),
-        ("ATRsFromHma bar expansion (C11)", Column.IND_C11.value, "flag"),
-    ],
-}
-
-
-def strategy_from_csv_path(csv_path: str) -> Optional[str]:
-    filename = csv_path.replace("\\", "/").rsplit("/", 1)[-1]
-    return next(
-        (name for name in STRATEGY_PARAM_COLUMNS if filename.startswith(f"{name}-")),
-        None,
-    )
-
-
-# ============================================================================
-# Shared defaults
-# ============================================================================
-MIN_N_DEFAULT = 30
-MIN_TRADES_FOR_MODEL_DEFAULT = 60
 
 # Derived, script-internal column (not present in the source CSV) -- added by
 # TradeDataLoader.load_trades to every loaded DataFrame.
 PROFIT_HIT_COL = "ProfitHit"
 
 # Prefix used by the strategy's boolean condition flags (C1, C2, ... C16).
-BOOLEAN_FLAG_PREFIX = "ind_C"
+BOOLEAN_FLAG_PREFIX = ColumnPrefix.IND_FLAG.value
 
 # Columns that are identifiers / timestamps / raw metadata, not tunable
 # continuous entry-filter parameters. Used by scripts that auto-detect
 # candidate parameters from the CSV.
-NON_PARAM_COLUMNS = {
+NON_PARAM_COLUMNS = frozenset({
     Column.SYMBOL.value, Column.ENTRY_DATE.value, Column.ENTRY_TIME.value,
     Column.ENTRY_NAME.value, Column.ENTRY_PRICE.value, Column.EXIT_DATE.value,
     Column.EXIT_TIME.value, Column.EXIT_NAME.value, Column.EXIT_PRICE.value,
@@ -222,7 +53,7 @@ NON_PARAM_COLUMNS = {
     Column.IND_BAR_TIME.value, Column.IND_BAR_NUMBER.value, Column.IND_TICK.value,
     Column.IND_INTERVAL.value, Column.IND_SIGNAL_SENT.value, Column.IND_CLOSE.value,
     Column.IND_R_T.value, Column.IND_COMPUTER_TIME.value, PROFIT_HIT_COL,
-}
+})
 
 # Entry-path stratification candidates (see EntryPathAnalyzer below).
 PATTERN_SCORE_COL_CANDIDATES = [Column.IND_PATTERN_ENTRY_SCORE.value]
@@ -233,6 +64,7 @@ CVD_SCORE_COL_CANDIDATES = [Column.IND_CVD_ENTRY_SCORE.value]
 # TradeDataLoader -- shared CSV loading + direction splitting.
 # ============================================================================
 class TradeDataLoader:
+    """Loads a merged trade CSV into a DataFrame and splits it by trade direction."""
 
     @staticmethod
     def _drop_invalid_date_rows(df: pd.DataFrame, column: str) -> pd.DataFrame:
@@ -295,7 +127,7 @@ class TradeDataLoader:
         return df
 
     @staticmethod
-    def split_by_direction(df: pd.DataFrame) -> tuple:
+    def split_by_direction(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
         """Returns (long_df, short_df), each reset-indexed."""
         long_df = df[df[Column.IND_SIGNAL_SENT.value] == 1].reset_index(drop=True)
         short_df = df[df[Column.IND_SIGNAL_SENT.value] == -1].reset_index(drop=True)
@@ -311,12 +143,18 @@ class TradeDataLoader:
 # only requires >=2 unique values.
 # ============================================================================
 class ColumnSelector:
+    """Decides which CSV columns are tunable continuous parameters and which are boolean condition flags."""
 
     @staticmethod
-    def get_param_columns(df: pd.DataFrame, explicit: Optional[list] = None,
-                           non_param_columns: Optional[set] = None,
+    def get_param_columns(df: pd.DataFrame, explicit: list[str] | None = None,
+                           non_param_columns: Collection[str] | None = None,
                            exclude_boolean_flags: bool = True,
-                           min_unique: int = 3) -> list:
+                           min_unique: int = 3) -> list[str]:
+        """Parameter columns: `explicit` ones (validated, comparison suffixes such as '<98' stripped), else every
+        numeric column outside `non_param_columns` with at least `min_unique` distinct values.
+
+        Raises ValueError naming every explicit column that is not in the CSV.
+        """
         if non_param_columns is None:
             non_param_columns = NON_PARAM_COLUMNS
         if explicit:
@@ -352,7 +190,8 @@ class ColumnSelector:
         return params
 
     @staticmethod
-    def get_boolean_flag_columns(df: pd.DataFrame) -> list:
+    def get_boolean_flag_columns(df: pd.DataFrame) -> list[str]:
+        """The ind_C<number> condition-flag columns, in CSV order."""
         return [c for c in df.columns
                 if c.startswith(BOOLEAN_FLAG_PREFIX) and c[len(BOOLEAN_FLAG_PREFIX):].isdigit()]
 
@@ -367,9 +206,11 @@ class ColumnSelector:
 # fired, so each can be analyzed independently.
 # ============================================================================
 class EntryPathAnalyzer:
+    """Splits trades by which side of the PatternEntryScore-or-CVDEntryScore gate fired (see the comment above)."""
 
     @staticmethod
-    def autodetect_column(df: pd.DataFrame, candidates: list, override: Optional[str] = None) -> Optional[str]:
+    def autodetect_column(df: pd.DataFrame, candidates: Iterable[str], override: str | None = None) -> str | None:
+        """`override` if it is a column (else None); without one, the first candidate present in the CSV."""
         if override:
             return override if override in df.columns else None
         for c in candidates:
@@ -395,9 +236,9 @@ class EntryPathAnalyzer:
         return pd.Series(path, index=df.index)
 
     @staticmethod
-    def resolve_entry_path_config(df: pd.DataFrame, pattern_score_col: Optional[str],
-                                   cvd_score_col: Optional[str], min_pattern_score: Optional[float],
-                                   min_cvd_score: Optional[float]) -> Optional[dict]:
+    def resolve_entry_path_config(df: pd.DataFrame, pattern_score_col: str | None,
+                                   cvd_score_col: str | None, min_pattern_score: float | None,
+                                   min_cvd_score: float | None) -> dict[str, Any] | None:
         """Returns a dict with resolved column names if entry-path splitting is
         requested and possible, else None (caller should behave exactly as if
         entry-path stratification were never requested)."""
@@ -419,7 +260,7 @@ class EntryPathAnalyzer:
                 "min_pattern": min_pattern_score, "min_cvd": min_cvd_score}
 
     @staticmethod
-    def add_cli_args(ap):
+    def add_cli_args(ap: ArgumentParser) -> None:
         """Registers the --min-pattern-score / --min-cvd-score / --pattern-score-col
         / --cvd-score-col arguments shared by every script that supports
         entry-path stratification."""
@@ -437,7 +278,8 @@ class EntryPathAnalyzer:
                              f"{CVD_SCORE_COL_CANDIDATES} if not given.")
 
     @staticmethod
-    def strip_column(components: list, col: str, component_columns_fn) -> list:
+    def strip_column[T](components: list[T], col: str,
+                        component_columns_fn: Callable[[T], Collection[str]]) -> list[T]:
         """Drops any component that reads from `col` -- used to exclude a
         bucket's own classification column (tautological within that
         bucket). `component_columns_fn` extracts the column(s) a component

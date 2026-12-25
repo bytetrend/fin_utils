@@ -65,7 +65,8 @@ import argparse
 import json
 import sys
 from dataclasses import dataclass, asdict
-from typing import Optional
+from collections.abc import Callable, Iterator
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -77,23 +78,29 @@ except ImportError:
     print("This script requires optuna: pip install optuna --break-system-packages", file=sys.stderr)
     raise
 
+from log_schema import Column, ComponentMode
 from optimizer_constants import (
-    Column, MIN_N_DEFAULT, PROFIT_HIT_COL, PATTERN_SCORE_COL_CANDIDATES,
-    CVD_SCORE_COL_CANDIDATES, DEFAULT_ENTRY_SCORE_COMPONENTS, STRATEGY_COMPONENTS,
-    TradeDataLoader, EntryPathAnalyzer, strategy_from_csv_path, existing_file,
+    PROFIT_HIT_COL, PATTERN_SCORE_COL_CANDIDATES, CVD_SCORE_COL_CANDIDATES,
+    TradeDataLoader, EntryPathAnalyzer, existing_file,
 )
+from settings import ConfigLoader
 
+
+type Component = tuple[str, str | tuple[str, str], str]
+"""(label, column -- or (columnA, columnB) for mode "or" --, mode) of one EntryScore component."""
 
 # Comparison modes: "flag" (nonzero), "gt0", "lt0", and "or" (either flag is nonzero).
-COMPARISON_SYMBOLS = {"flag": "!=0", "gt0": ">0", "lt0": "<0", "or": "OR"}
+COMPARISON_SYMBOLS = {ComponentMode.FLAG: "!=0", ComponentMode.GT0: ">0",
+                      ComponentMode.LT0: "<0", ComponentMode.OR: "OR"}
 
 
 @dataclass
 class WeightResult:
+    """Best EntryScore weights and threshold for one direction, with train / held-out test performance."""
     direction_label: str
     total_train_n: int
     total_test_n: int
-    weights: dict           # {label: weight}
+    weights: dict[str, int]   # {label: weight}
     threshold: int
     max_possible_score: int
     train_n: int
@@ -107,7 +114,7 @@ class WeightResult:
     baseline_test_expectancy: float    # same filter, evaluated on test
     equal_weight_best_threshold: int
     n_trials_run: int
-    warning: Optional[str] = None
+    warning: str | None = None
 
 
 # ============================================================================
@@ -117,11 +124,10 @@ class WeightResult:
 # search, entry-path stratification, and result formatting.
 # ============================================================================
 class ParameterOptimizer:
+    """Optuna search for integer EntryScore weights per component plus the score threshold that best filters trades."""
 
-    def __init__(self, min_n: int = MIN_N_DEFAULT, n_trials: int = 2000,
-                 test_fraction: float = 0.25, cv_folds: int = 1,
-                 max_weight: int = 5, min_threshold_frac: float = 0.3,
-                 seed: int = 42):
+    def __init__(self, min_n: int, n_trials: int, test_fraction: float, cv_folds: int,
+                 max_weight: int, min_threshold_frac: float, seed: int) -> None:
         self.min_n = min_n
         self.n_trials = n_trials
         self.test_fraction = test_fraction
@@ -135,17 +141,19 @@ class ParameterOptimizer:
     # ------------------------------------------------------------------
     @staticmethod
     def load_trades(csv_path: str) -> pd.DataFrame:
+        """The merged trade CSV sorted by EntryDate (needed for the chronological split)."""
         return TradeDataLoader.load_trades(csv_path, sort_by_entry_date=True)
 
     @staticmethod
-    def split_by_direction(df: pd.DataFrame) -> tuple:
+    def split_by_direction(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
+        """(long trades, short trades), each reset-indexed."""
         return TradeDataLoader.split_by_direction(df)
 
     # ------------------------------------------------------------------
     # Component parsing / matrix construction
     # ------------------------------------------------------------------
     @staticmethod
-    def parse_components_arg(spec: str) -> list:
+    def parse_components_arg(spec: str) -> list[Component]:
         """Parses a '--components'-style override string:
         'Label1:col1:flag,Label2:col2:gt0,Label3:col3:lt0,Label4:colA|colB:or'
         """
@@ -153,13 +161,13 @@ class ParameterOptimizer:
         for part in spec.split(","):
             label, col_spec, cmp = part.split(":")
             label = label.strip()
-            if cmp == "or":
+            if cmp == ComponentMode.OR:
                 cols = tuple(c.strip() for c in col_spec.split("|"))
                 if len(cols) != 2:
                     raise ValueError(f"'or' comparison requires exactly 2 columns separated by "
                                       f"'|' for component '{label}', got: {col_spec}")
                 comps.append((label, cols, cmp))
-            elif cmp in ("flag", "gt0", "lt0"):
+            elif cmp in (ComponentMode.FLAG, ComponentMode.GT0, ComponentMode.LT0):
                 comps.append((label, col_spec.strip(), cmp))
             else:
                 raise ValueError(f"Unknown comparison '{cmp}' for component '{label}' "
@@ -167,16 +175,17 @@ class ParameterOptimizer:
         return comps
 
     @staticmethod
-    def component_columns(component: tuple) -> tuple:
+    def component_columns(component: Component) -> tuple[str, ...]:
         """Returns the column(s) a component reads from, always as a tuple."""
         _, col, cmp = component
-        return col if cmp == "or" else (col,)
+        return col if cmp == ComponentMode.OR else (col,)
 
     @staticmethod
-    def build_component_matrix(df: pd.DataFrame, components: list) -> np.ndarray:
+    def build_component_matrix(df: pd.DataFrame, components: list[Component]) -> np.ndarray:
+        """0/1 matrix, one column per component (shape trades x components). Raises ValueError for a missing column."""
         cols = []
         for label, col, cmp in components:
-            if cmp == "or":
+            if cmp == ComponentMode.OR:
                 col1, col2 = col
                 for c in (col1, col2):
                     if c not in df.columns:
@@ -185,11 +194,11 @@ class ParameterOptimizer:
             else:
                 if col not in df.columns:
                     raise ValueError(f"Component column '{col}' (for '{label}') not found in CSV.")
-                if cmp == "flag":
+                if cmp == ComponentMode.FLAG:
                     vals = (df[col].fillna(0) != 0).astype(int).to_numpy()
-                elif cmp == "gt0":
+                elif cmp == ComponentMode.GT0:
                     vals = (df[col].fillna(0) > 0).astype(int).to_numpy()
-                elif cmp == "lt0":
+                elif cmp == ComponentMode.LT0:
                     vals = (df[col].fillna(0) < 0).astype(int).to_numpy()
                 else:
                     raise ValueError(f"Unknown comparison '{cmp}' for component '{label}'")
@@ -197,15 +206,17 @@ class ParameterOptimizer:
         return np.column_stack(cols)  # shape (n_trades, n_components)
 
     @staticmethod
-    def print_components(components: list, indent: str = "    "):
+    def print_components(components: list[Component], indent: str = "    ") -> None:
+        """Prints one line per component: label, column(s) and comparison."""
         for label, col, cmp in components:
-            col_str = " | ".join(col) if cmp == "or" else col
+            col_str = " | ".join(col) if cmp == ComponentMode.OR else col
             print(f"{indent}{label:<38} <- {col_str} ({COMPARISON_SYMBOLS[cmp]})")
 
     # ------------------------------------------------------------------
     # Train/test split & cross-validation folds
     # ------------------------------------------------------------------
-    def chronological_split(self, d: pd.DataFrame) -> tuple:
+    def chronological_split(self, d: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
+        """(train, test): the last `test_fraction` of the (date-sorted) trades is the test window."""
         n = len(d)
         if self.test_fraction <= 0:
             return d.reset_index(drop=True), d.iloc[0:0].reset_index(drop=True)
@@ -214,7 +225,8 @@ class ParameterOptimizer:
         return d.iloc[:n_train].reset_index(drop=True), d.iloc[n_train:].reset_index(drop=True)
 
     @staticmethod
-    def kfold_indices(n: int, k: int, seed: int = 42):
+    def kfold_indices(n: int, k: int, seed: int) -> Iterator[tuple[np.ndarray, np.ndarray]]:
+        """(train indices, validation indices) for each of `k` shuffled folds of range(n)."""
         rng = np.random.RandomState(seed)
         idx = np.arange(n)
         rng.shuffle(idx)
@@ -224,10 +236,12 @@ class ParameterOptimizer:
             train_idx = np.concatenate([folds[j] for j in range(k) if j != i])
             yield train_idx, val_idx
 
-    def best_equal_weight_threshold(self, comp_matrix: np.ndarray, pl: np.ndarray) -> tuple:
+    def best_equal_weight_threshold(self, comp_matrix: np.ndarray, pl: np.ndarray) -> tuple[float, int, int]:
         """Baseline: current formula (all weights = 1). Finds the best score
         cutoff for THIS baseline, so the optimized weights have a fair
-        comparison point (not just compared against taking every trade)."""
+        comparison point (not just compared against taking every trade).
+
+        Returns (expectancy, threshold, trades); threshold 0 = no cutoff met min_n."""
         scores = comp_matrix.sum(axis=1)
         max_score = comp_matrix.shape[1]
         best = None
@@ -246,11 +260,14 @@ class ParameterOptimizer:
     # ------------------------------------------------------------------
     # Optuna objective & search
     # ------------------------------------------------------------------
-    def make_objective(self, comp_matrix: np.ndarray, pl: np.ndarray, n_components: int):
+    def make_objective(self, comp_matrix: np.ndarray, pl: np.ndarray,
+                       n_components: int) -> Callable[[optuna.Trial], float]:
+        """Optuna objective: expectancy of the trades whose weighted score reaches the trial's threshold."""
         n = len(pl)
         fold_splits = list(self.kfold_indices(n, self.cv_folds, self.seed)) if self.cv_folds > 1 else None
 
-        def objective(trial):
+        def objective(trial: optuna.Trial) -> float:
+            """Expectancy to maximise; heavily penalised for all-zero weights or fewer than min_n trades."""
             weights = np.array([trial.suggest_int(f"w_{i}", 0, self.max_weight) for i in range(n_components)])
             max_score = int(weights.sum())
             if max_score == 0:
@@ -286,8 +303,9 @@ class ParameterOptimizer:
 
         return objective
 
-    def optimize_direction(self, df: pd.DataFrame, label: str, components: list,
+    def optimize_direction(self, df: pd.DataFrame, label: str, components: list[Component],
                             seed_offset: int = 0) -> WeightResult:
+        """Search weights and threshold on the training window and evaluate them on the test window."""
         labels = [c[0] for c in components]
         train_df, test_df = self.chronological_split(df)
 
@@ -372,19 +390,21 @@ class ParameterOptimizer:
     # (optimizer_constants.py), used identically by the other three scripts.
     # ------------------------------------------------------------------
     @staticmethod
-    def resolve_entry_path_config(df: pd.DataFrame, pattern_score_col: Optional[str],
-                                   cvd_score_col: Optional[str], min_pattern_score: Optional[float],
-                                   min_cvd_score: Optional[float]) -> Optional[dict]:
+    def resolve_entry_path_config(df: pd.DataFrame, pattern_score_col: str | None,
+                                   cvd_score_col: str | None, min_pattern_score: float | None,
+                                   min_cvd_score: float | None) -> dict[str, Any] | None:
+        """See EntryPathAnalyzer.resolve_entry_path_config."""
         return EntryPathAnalyzer.resolve_entry_path_config(df, pattern_score_col, cvd_score_col,
                                                             min_pattern_score, min_cvd_score)
 
     @staticmethod
     def compute_entry_path(df: pd.DataFrame, pattern_col: str, cvd_col: str,
                             min_pattern: float, min_cvd: float) -> pd.Series:
+        """See EntryPathAnalyzer.compute_entry_path."""
         return EntryPathAnalyzer.compute_entry_path(df, pattern_col, cvd_col, min_pattern, min_cvd)
 
     @staticmethod
-    def strip_column(components: list, col: str) -> list:
+    def strip_column(components: list[Component], col: str) -> list[Component]:
         """Drops any component that reads from `col` -- used to exclude a
         bucket's own classification column (tautological within that
         bucket), including when `col` appears inside an 'or' component."""
@@ -394,7 +414,8 @@ class ParameterOptimizer:
     # Result formatting
     # ------------------------------------------------------------------
     @staticmethod
-    def print_result(r: WeightResult, min_n: int):
+    def print_result(r: WeightResult, min_n: int) -> None:
+        """Prints one direction's weights, threshold and train/test figures next to the equal-weight baseline."""
         print(f"\n{'='*72}")
         print(f" {r.direction_label.upper()}")
         print(f"{'='*72}")
@@ -441,23 +462,29 @@ class ParameterOptimizer:
 # ============================================================================
 # CLI
 # ============================================================================
-def main():
+def main() -> None:
+    """Optimize EntryScore weights on one merged trade CSV and print / write the report."""
+    config = ConfigLoader.load_or_exit()
+    settings = config.optimizer
+    ew = settings.entryscore_weight
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("csv_path", type=existing_file, help="Path to the merged trade CSV")
-    ap.add_argument("--min-n", type=int, default=MIN_N_DEFAULT,
-                    help=f"Minimum trades required in any filtered training subset (default {MIN_N_DEFAULT})")
-    ap.add_argument("--n-trials", type=int, default=2000,
-                    help="Number of Optuna trials per direction (default 2000 -- this search space "
-                         "is larger than the threshold sweep, so it benefits from more trials)")
-    ap.add_argument("--test-fraction", type=float, default=0.25,
-                    help="Fraction of trades (chronologically last) held out as the test set (default 0.25)")
-    ap.add_argument("--cv-folds", type=int, default=1,
-                    help="If > 1, cross-validate the objective across this many folds of training data (default 1 = off)")
-    ap.add_argument("--max-weight", type=int, default=5,
-                    help="Maximum integer weight searched per component (default 5)")
-    ap.add_argument("--min-threshold-frac", type=float, default=0.3,
-                    help="Minimum score threshold searched, as a fraction of that trial's max "
-                         "possible score (default 0.3). Prevents the search from 'winning' with "
+    ap.add_argument("--min-n", type=int, default=settings.min_n,
+                    help=f"Minimum trades required in any filtered training subset (default {settings.min_n})")
+    ap.add_argument("--n-trials", type=int, default=ew.n_trials,
+                    help=f"Number of Optuna trials per direction (default {ew.n_trials} -- this search space "
+                         f"is larger than the threshold sweep, so it benefits from more trials)")
+    ap.add_argument("--test-fraction", type=float, default=settings.test_fraction,
+                    help=f"Fraction of trades (chronologically last) held out as the test set "
+                         f"(default {settings.test_fraction})")
+    ap.add_argument("--cv-folds", type=int, default=ew.cv_folds,
+                    help=f"If > 1, cross-validate the objective across this many folds of training data "
+                         f"(default {ew.cv_folds}; 1 = off)")
+    ap.add_argument("--max-weight", type=int, default=ew.max_weight,
+                    help=f"Maximum integer weight searched per component (default {ew.max_weight})")
+    ap.add_argument("--min-threshold-frac", type=float, default=ew.min_threshold_frac,
+                    help=f"Minimum score threshold searched, as a fraction of that trial's max "
+                         f"possible score (default {ew.min_threshold_frac}). Prevents the search from 'winning' with "
                          "a near-zero threshold that just means 'any single component fired' -- "
                          "a degenerate filter indistinguishable from no filter, regardless of the "
                          "weights found. Set to 0 to disable and restore the unconstrained search.")
@@ -471,9 +498,11 @@ def main():
                          "Falls back to --components or the default list if not given.")
     ap.add_argument("--components-short", default=None,
                     help="Override the component list for SHORT only (same format as --components-long).")
-    ap.add_argument("--seed", type=int, default=42, help="Random seed for reproducibility")
+    ap.add_argument("--seed", type=int, default=settings.seed,
+                    help=f"Random seed for reproducibility (default {settings.seed})")
     ap.add_argument("--output", default=None, help="Optional path to write the full JSON report")
     EntryPathAnalyzer.add_cli_args(ap)
+    ConfigLoader.add_env_argument(ap)
     args = ap.parse_args()
 
     opt = ParameterOptimizer(min_n=args.min_n, n_trials=args.n_trials, test_fraction=args.test_fraction,
@@ -484,8 +513,7 @@ def main():
     if args.components:
         base_components = opt.parse_components_arg(args.components)
     else:
-        strategy = strategy_from_csv_path(args.csv_path)
-        base_components = STRATEGY_COMPONENTS.get(strategy, DEFAULT_ENTRY_SCORE_COMPONENTS)
+        base_components = config.entry_score_components(config.strategy_for_file(args.csv_path))
     components_long = opt.parse_components_arg(args.components_long) if args.components_long else base_components
     components_short = opt.parse_components_arg(args.components_short) if args.components_short else base_components
 
@@ -506,7 +534,8 @@ def main():
         print(f"  Entry-path stratification ON: pattern_col={path_cfg['pattern_col']} "
               f"(>= {path_cfg['min_pattern']}), cvd_col={path_cfg['cvd_col']} (>= {path_cfg['min_cvd']})")
 
-    def run_one(sub_df: pd.DataFrame, label: str, seed_offset: int, use_components: list) -> WeightResult:
+    def run_one(sub_df: pd.DataFrame, label: str, seed_offset: int, use_components: list[Component]) -> WeightResult:
+        """Optimize and print one subset of trades."""
         r = opt.optimize_direction(sub_df, label, use_components, seed_offset)
         opt.print_result(r, args.min_n)
         return r

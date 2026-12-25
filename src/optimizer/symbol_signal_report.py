@@ -3,7 +3,7 @@
 symbol_signal_report.py
 
 Counts how many signals each symbol generated, per strategy, from the
-indicator logs under LOG_IND_DIR, e.g.
+indicator logs under [paths] log_ind_dir of config/config.toml, e.g.
     AtsFastReversal-WDC-0-10-9-0.60-19-30-20-30-20.0-100-20261218-161236.csv
 
 Its purpose is to find symbols that produce few or no signals so they can be
@@ -32,17 +32,19 @@ import csv
 import glob
 import os
 from datetime import datetime
+from typing import Any
 
 from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill
+from openpyxl.worksheet.worksheet import Worksheet
 
 # Same folder: shared helper so "what is a signal" matches merge_trades.py.
-from build_signals import is_signal_value
-from optimizer_constants import STRATEGIES
+from build_signals import is_signal_value, SIDE_SUFFIXES
+from log_schema import LogSuffix
+from settings import ConfigLoader
 
-LOG_IND_DIR = r"C:\Invest\logs\ind"
-OUT_DIR = r"C:\Invest\logs\merged"
-DEFAULT_EXCEL_NAME = "symbol_signal_counts.xlsx"
+type SymbolStats = dict[str, Any]
+"""{signals, long, short, files: int, intervals: set[str], first, last: YYYYMMDD str} for one symbol."""
 
 HEADER_FONT = Font(bold=True, color="FFFFFF")
 HEADER_FILL = PatternFill(start_color="366092", end_color="366092", fill_type="solid")
@@ -53,13 +55,14 @@ TOTAL_FONT = Font(bold=True)
 # ----------------------------------------------------------------------------
 # Arguments
 # ----------------------------------------------------------------------------
-def parse_args():
+def parse_args(excel_name: str) -> argparse.Namespace:
+    """Command line of the script; `excel_name` is only shown in the --excel help."""
     parser = argparse.ArgumentParser(
         description="Count signals per symbol for each strategy from the indicator logs."
     )
     parser.add_argument(
         "-r", "--recursive", action="store_true",
-        help="Search for indicator CSV files recursively under LOG_IND_DIR.",
+        help="Search for indicator CSV files recursively under [paths] log_ind_dir.",
     )
     parser.add_argument(
         "--extra-dir", "--extra_dir", dest="extra_dir",
@@ -71,16 +74,18 @@ def parse_args():
     )
     parser.add_argument(
         "--strategies",
-        help="Comma-separated strategy names (default: STRATEGIES from optimizer_constants).",
+        help="Comma-separated strategy names (default: every [strategies] entry of config.toml).",
     )
     parser.add_argument(
         "--excel", default=None,
-        help=f"Excel output path (default: <OUT_DIR>\\{DEFAULT_EXCEL_NAME}).",
+        help=f"Excel output path (default: <[paths] out_dir>\\{excel_name}).",
     )
+    ConfigLoader.add_env_argument(parser)
     return parser.parse_args()
 
 
-def split_list(value, flag):
+def split_list(value: str | None, flag: str) -> list[str]:
+    """'A, B' -> ['A', 'B']; None -> []. Exits when an item is empty, naming `flag`."""
     items = [v.strip() for v in value.split(",")] if value else []
     if any(not v for v in items):
         raise SystemExit(f"{flag} must contain a comma-separated list of non-empty names.")
@@ -90,7 +95,8 @@ def split_list(value, flag):
 # ----------------------------------------------------------------------------
 # Helpers (same parsing as merge_trades.py)
 # ----------------------------------------------------------------------------
-def find_csv_files(base_dir, filename_pattern, recursive=False):
+def find_csv_files(base_dir: str, filename_pattern: str, recursive: bool = False) -> list[str]:
+    """Sorted paths matching `filename_pattern` in `base_dir` (and below it when recursive); [] if missing."""
     if not os.path.isdir(base_dir):
         return []
     if recursive:
@@ -98,7 +104,8 @@ def find_csv_files(base_dir, filename_pattern, recursive=False):
     return sorted(glob.glob(os.path.join(base_dir, filename_pattern)))
 
 
-def norm_date(s):
+def norm_date(s: str | None) -> str:
+    """Any of the log date formats as YYYYMMDD; unparsable text is returned stripped."""
     s = (s or "").strip()
     for fmt in ("%Y%m%d", "%Y-%m-%d", "%Y/%m/%d", "%m/%d/%Y"):
         try:
@@ -108,7 +115,7 @@ def norm_date(s):
     return s
 
 
-def interval_from_name(fname):
+def interval_from_name(fname: str) -> str:
     """Bar interval from a log name: <Strategy>-<Symbol>-<BarType>-<Interval>-..."""
     parts = os.path.basename(fname).split("-")
     try:
@@ -117,14 +124,16 @@ def interval_from_name(fname):
         return ""
 
 
-def to_int(x):
+def to_int(x: str | None) -> int | None:
+    """Integer value of a numeric CSV cell such as '1' or '-1.0'; None when it is not numeric."""
     try:
         return int(float((x or "").strip()))
     except ValueError:
         return None
 
 
-def fmt_date(yyyymmdd):
+def fmt_date(yyyymmdd: str | None) -> str:
+    """YYYYMMDD -> YYYY-MM-DD for the report; other text is returned unchanged ('' for None)."""
     try:
         return datetime.strptime(yyyymmdd, "%Y%m%d").strftime("%Y-%m-%d")
     except (TypeError, ValueError):
@@ -134,7 +143,7 @@ def fmt_date(yyyymmdd):
 # ----------------------------------------------------------------------------
 # Counting
 # ----------------------------------------------------------------------------
-def count_signals(strategy, directories, recursive=False):
+def count_signals(strategy: str, directories: list[str], recursive: bool = False) -> dict[str, SymbolStats]:
     """Returns {symbol: stats} for one strategy.
 
     stats = {signals, long, short, files, intervals:set, first, last}.
@@ -144,11 +153,11 @@ def count_signals(strategy, directories, recursive=False):
     for directory in directories:
         files.extend(find_csv_files(directory, f"{strategy}-*.csv", recursive=recursive))
     # Trade logs never live under ind, but skip them in case one was copied there.
-    files = [f for f in files if not f.lower().endswith("-trades.csv")]
-    files = [f for f in files if not f.lower().endswith(("-trigger.csv", "-params.csv"))]
+    files = [f for f in files if not f.lower().endswith(LogSuffix.TRADES)]
+    files = [f for f in files if not f.lower().endswith(SIDE_SUFFIXES)]
 
-    symbols = {}
-    seen = {}  # (symbol, date, interval, bar) -> direction of the first signal row
+    symbols: dict[str, SymbolStats] = {}
+    seen: dict[tuple[str, str, str, str], int] = {}  # (symbol, date, interval, bar) -> direction of the first signal row
     for f in files:
         fname = os.path.basename(f)
         parts = fname.split("-")
@@ -197,7 +206,8 @@ def count_signals(strategy, directories, recursive=False):
     return symbols
 
 
-def sort_key_interval(iv):
+def sort_key_interval(iv: str) -> tuple[int, float | str]:
+    """Sort key that orders numeric intervals numerically, before any non-numeric ones."""
     try:
         return (0, float(iv))
     except ValueError:
@@ -207,7 +217,8 @@ def sort_key_interval(iv):
 # ----------------------------------------------------------------------------
 # Excel
 # ----------------------------------------------------------------------------
-def write_header(ws, headers, widths):
+def write_header(ws: Worksheet, headers: list[str], widths: list[int]) -> None:
+    """Styled header row with column widths; freezes the panes below it."""
     for col, (header, width) in enumerate(zip(headers, widths), 1):
         cell = ws.cell(row=1, column=col, value=header)
         cell.font = HEADER_FONT
@@ -216,8 +227,10 @@ def write_header(ws, headers, widths):
     ws.freeze_panes = "A2"
 
 
-def write_rows(ws, rows, zero_col_index):
-    """Writes rows from row 2; rows whose value at zero_col_index is 0 are highlighted."""
+def write_rows(ws: Worksheet, rows: list[list[Any]], zero_col_index: int) -> int:
+    """Writes rows from row 2; rows whose value at zero_col_index is 0 are highlighted.
+
+    Returns the row number after a one-row gap, where the total row goes."""
     for r, values in enumerate(rows, 2):
         highlight = values[zero_col_index] == 0
         for c, value in enumerate(values, 1):
@@ -227,14 +240,16 @@ def write_rows(ws, rows, zero_col_index):
     return len(rows) + 2
 
 
-def write_total_row(ws, row, label, values):
+def write_total_row(ws: Worksheet, row: int, label: str, values: list[int | None]) -> None:
+    """Bold total row: `label` in column A, then `values` from column B (None leaves the cell empty)."""
     ws.cell(row=row, column=1, value=label).font = TOTAL_FONT
     for c, value in enumerate(values, 2):
         if value is not None:
             ws.cell(row=row, column=c, value=value).font = TOTAL_FONT
 
 
-def write_strategy_sheet(wb, strategy, symbols):
+def write_strategy_sheet(wb: Workbook, strategy: str, symbols: dict[str, SymbolStats]) -> None:
+    """One sheet per strategy: a row per symbol, most signals first, with a total row."""
     ws = wb.create_sheet(strategy[:31])  # Excel sheet name limit
     headers = ["Symbol", "Signals", "Long", "Short", "Files", "Intervals", "First Date", "Last Date"]
     write_header(ws, headers, [12, 10, 8, 8, 8, 22, 12, 12])
@@ -259,7 +274,8 @@ def write_strategy_sheet(wb, strategy, symbols):
     ])
 
 
-def write_all_strategies_sheet(ws, results):
+def write_all_strategies_sheet(ws: Worksheet, results: dict[str, dict[str, SymbolStats]]) -> None:
+    """Overview sheet: total signals per symbol across strategies plus one column per strategy."""
     strategies = [s for s in results if results[s]]
     all_symbols = sorted({sym for s in strategies for sym in results[s]})
     headers = ["Symbol", "Total Signals", "Long", "Short", "Strategies With Signals"] + strategies
@@ -292,7 +308,8 @@ def write_all_strategies_sheet(ws, results):
                   "A blank strategy cell means that symbol had no indicator files for it.")
 
 
-def create_excel(results, path):
+def create_excel(results: dict[str, dict[str, SymbolStats]], path: str) -> None:
+    """Writes the overview sheet and one sheet per strategy to `path`."""
     wb = Workbook()
     ws = wb.active
     ws.title = "All Strategies"
@@ -305,18 +322,22 @@ def create_excel(results, path):
 # ----------------------------------------------------------------------------
 # Main
 # ----------------------------------------------------------------------------
-def main():
-    global LOG_IND_DIR, OUT_DIR
-    args = parse_args()
+def main() -> None:
+    """Count signals per symbol for each strategy and write the Excel report."""
+    config = ConfigLoader.load_or_exit()
+    excel_name = config.reports.symbol_report.excel_name
+    args = parse_args(excel_name)
+    log_ind_dir = str(config.paths.log_ind_dir)
+    out_dir = str(config.paths.out_dir)
     if args.extra_dir:
-        LOG_IND_DIR = os.path.join(LOG_IND_DIR, args.extra_dir)
-        OUT_DIR = os.path.join(OUT_DIR, args.extra_dir)
+        log_ind_dir = os.path.join(log_ind_dir, args.extra_dir)
+        out_dir = os.path.join(out_dir, args.extra_dir)
     folders = split_list(args.folders, "--folders")
-    indicator_dirs = [os.path.join(LOG_IND_DIR, f) for f in folders] or [LOG_IND_DIR]
+    indicator_dirs = [os.path.join(log_ind_dir, f) for f in folders] or [log_ind_dir]
     for d in indicator_dirs:
         if not os.path.isdir(d):
             print(f"Warning: indicator directory not found: {d}")
-    strategies = split_list(args.strategies, "--strategies") or list(STRATEGIES)
+    strategies = split_list(args.strategies, "--strategies") or list(config.strategy_names)
 
     results = {s: count_signals(s, indicator_dirs, recursive=args.recursive) for s in strategies}
 
@@ -334,7 +355,7 @@ def main():
     if zero:
         print(f"\nNo signals in any strategy ({len(zero)}): {', '.join(zero)}")
 
-    out_path = args.excel or os.path.join(OUT_DIR, DEFAULT_EXCEL_NAME)
+    out_path = args.excel or os.path.join(out_dir, excel_name)
     out_dir = os.path.dirname(out_path)
     if out_dir:
         os.makedirs(out_dir, exist_ok=True)

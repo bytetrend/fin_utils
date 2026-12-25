@@ -1,0 +1,164 @@
+# Configuration of the ATS optimizer pipeline (src/optimizer).
+#
+# Every value here is written once and used by all scripts; command-line flags still
+# override them for a single run. Lookup order, first match wins:
+#   1. environment variable ATS_<TABLE>_<KEY>   e.g. ATS_PATHS_OUT_DIR, ATS_OPTIMIZER_OPTUNA_N_TRIALS
+#   2. config.<env>.toml next to this file       env from --env or ATS_ENV (default dev); optional
+#   3. this file
+# Unknown tables or keys are an error. Folder of this file can be changed with ATS_CONFIG_DIR.
+
+[paths]
+log_signal_dir = 'C:\Invest\logs\signal'
+log_ind_dir = 'C:\Invest\logs\ind'
+out_dir = 'C:\Invest\logs\merged'
+temp_out_dir = 'C:\Invest\logs\merged_tmp'
+
+# --------------------------------------------------------------------------------------
+# Reading indicator logs into signals (build_signals.py, analyze_signals.py)
+# --------------------------------------------------------------------------------------
+[signals]
+horizon = 20        # forward bars per signal
+flag_count = 13     # condition flags C1..C13
+# Indicator fields copied onto every signal (raw log names; ind_<name> once merged).
+# Strategy-specific extras are in [strategies.<Name>].extra_indicator_fields.
+indicator_fields = [
+    "CVDSpeedPct", "CVDDeltaPct", "CVDAcelPct", "CVDAcelPct_1", "DeltaATRs", "AvgATR", "BarATR",
+    "TrendBarCount", "Angle", "PipSpeed", "PipSpeedNorm", "PipSpeedAcel", "PipSpeedAcelNorm",
+    "ATRsFromHma", "ATRsFromSlowHma", "DeltaPips", "PipSpeedTrendPct", "HMAGapStdDev", "HMAGapMean",
+    "HMAGapCV",
+]
+
+# --------------------------------------------------------------------------------------
+# ats_* optimizers
+# --------------------------------------------------------------------------------------
+[optimizer]
+min_n = 30            # minimum trades in a filtered subset
+seed = 42
+test_fraction = 0.25  # chronologically last share of trades held out as the test set
+
+[optimizer.param]            # ats_param_optimizer.py
+top_n = 8
+max_candidates = 25
+
+[optimizer.optuna]           # ats_optuna_optimizer.py
+n_trials = 1000
+cv_folds = 1
+
+[optimizer.feature_importance]   # ats_feature_importance.py
+model = "random_forest"          # random_forest | gradient_boosting
+cv_folds = 5
+min_trades_for_model = 60
+
+[optimizer.entryscore_weight]    # ats_entryscore_weight_optimizer.py
+n_trials = 2000
+cv_folds = 1
+max_weight = 5
+min_threshold_frac = 0.3
+default_component_set = "default"   # used when the CSV name does not start with a known strategy
+
+# --------------------------------------------------------------------------------------
+# Reports
+# --------------------------------------------------------------------------------------
+[reports.analyze_signals]
+sim_target = 2.0    # ATR
+sim_stop = 1.5      # ATR
+equity = 20000      # position size used for the cost estimate
+slippage = 0.01     # per share and side
+
+[reports.analyze_signals.costs]   # IB Fixed
+commission_per_share = 0.005
+min_commission_per_order = 1.0
+sec_fee_rate = 20.6e-6
+share_lot = 20
+
+[reports.signal_check]       # ind_strat_signal_check.py
+entry_cutoff = "15:15"       # SessionEntryMinutesLimit
+pending_bars = 2             # MaxBarsFromSignal + 1
+
+[reports.symbol_report]      # symbol_signal_report.py
+excel_name = "symbol_signal_counts.xlsx"
+
+# --------------------------------------------------------------------------------------
+# Named column / component sets, referenced by name from [strategies]
+# --------------------------------------------------------------------------------------
+[column_sets]
+# The Fast and Slow Reversal indicators share the same CSV header.
+reversal = [
+    "ind_CVDSpeedPct", "ind_CVDDeltaPct", "ind_CVDAcelPct", "ind_CVDAcelPct_1", "ind_DeltaATRs",
+    "ind_AvgATR", "ind_BarATR", "ind_TrendBarCount", "ind_Angle", "ind_PipSpeed", "ind_PipSpeedNorm",
+    "ind_PipSpeedAcel", "ind_PipSpeedAcelNorm", "ind_ATRsFromHma", "ind_ATRsFromSlowHma",
+    "ind_DeltaPips", "ind_PipSpeedTrendPct", "ind_HMAGapStdDev", "ind_HMAGapMean", "ind_HMAGapCV",
+]
+trend_acceleration = [
+    "ind_CVDSpeedPct", "ind_CVDDeltaPct", "ind_CVDAcelPct", "ind_CVDAcelPct_1", "ind_AvgATR",
+    "ind_BarATR", "ind_BarATR_1", "ind_TwoBarTrueRangeVal", "ind_PipSpeed", "ind_ATRsFromHma",
+]
+
+# EntryScore components: mode = flag | gt0 | lt0 | or ("or" reads two flag columns).
+[component_sets]
+reversal = [
+    { label = "Speed flip (C5)", columns = ["ind_C5"], mode = "flag" },
+    { label = "PipSpeedTrendPct (C7)", columns = ["ind_C7"], mode = "flag" },
+    { label = "Bar formation (C14)", columns = ["ind_C14"], mode = "flag" },
+    { label = "Bar formation (C15)", columns = ["ind_C15"], mode = "flag" },
+    { label = "CVDSpeedPct (C6)", columns = ["ind_C6"], mode = "flag" },
+    { label = "CVD accel last 2 bars (C10)", columns = ["ind_C10"], mode = "flag" },
+    { label = "CVDDeltaPct confirms (C13)", columns = ["ind_C13"], mode = "flag" },
+    { label = "ATRsFromHma bar expansion (C11)", columns = ["ind_C11"], mode = "flag" },
+]
+default = [
+    { label = "Speed flip (C5)", columns = ["ind_C5"], mode = "flag" },
+    { label = "At least 1 CVD confirm (C6 Or C10)", columns = ["ind_C6", "ind_C10"], mode = "or" },
+    { label = "Bar formation (C14)", columns = ["ind_C14"], mode = "flag" },
+    { label = "Bar formation (C15)", columns = ["ind_C15"], mode = "flag" },
+    { label = "CVDSpeedPct (C6)", columns = ["ind_C6"], mode = "flag" },
+    { label = "CVD accel last 2 bars (C10)", columns = ["ind_C10"], mode = "flag" },
+    { label = "CVDDeltaPct confirms (C13)", columns = ["ind_C13"], mode = "flag" },
+    { label = "ATRsFromHma bar expansion (C11)", columns = ["ind_C11"], mode = "flag" },
+]
+trend_acceleration = [
+    { label = "Speed flip (C5)", columns = ["ind_C5"], mode = "flag" },
+    { label = "At least 1 CVD confirm (C6 Or C10)", columns = ["ind_C6", "ind_C10"], mode = "or" },
+    { label = "CVDSpeedPct (C6)", columns = ["ind_C6"], mode = "flag" },
+    { label = "CVD accel last 2 bars (C10)", columns = ["ind_C10"], mode = "flag" },
+    { label = "CVDDeltaPct confirms (C13)", columns = ["ind_C13"], mode = "flag" },
+    { label = "ATRsFromHma bar expansion (C11)", columns = ["ind_C11"], mode = "flag" },
+]
+
+# --------------------------------------------------------------------------------------
+# Strategies, in the order the pipeline processes them. The table key is the strategy
+# name and the log-file prefix (<Name>-<Symbol>-<BarType>-<Interval>-...csv).
+#   family                  reversal | trend (drives strategy-specific analysis rules)
+#   setup_flags             flags that make a basic setup
+#   acc_flag                flag of the CVD acceleration test
+#   entry_rule / fallback_limits   used only for old logs without a params file
+# --------------------------------------------------------------------------------------
+[strategies.AtsSlowReversal]
+family = "reversal"
+param_columns = "reversal"
+entry_score_components = "reversal"
+setup_flags = ["C1", "C2", "C4"]
+acc_flag = "C10"
+entry_rule = "C6&C13"
+extra_indicator_fields = []
+fallback_limits = { PipSpeedLimit = 0.5, ATRsFromHmaMinLongLim = 0.6, ATRsFromHmaMinShortLim = 0.7, ATRsFromHmaMaxLim = 1.5, CVDAcelPctLim = 30, CVDDeltaPctLim = 10, CVDSpeedPctLim = 20 }
+
+[strategies.AtsFastReversal]
+family = "reversal"
+param_columns = "reversal"
+entry_score_components = "reversal"
+setup_flags = ["C1", "C2", "C4"]
+acc_flag = "C10"
+entry_rule = "C8&C11&C10&C13"
+extra_indicator_fields = []
+fallback_limits = { PipSpeedLimit = 0.6, ATRsFromHmaMinLongLim = 0.6, ATRsFromHmaMinShortLim = 0.8, ATRsFromHmaMaxLim = 1.5, CVDAcelPctLim = 30, CVDDeltaPctLim = 10, CVDSpeedPctLim = 20 }
+
+[strategies.AtsTrendAcceleration]
+family = "trend"
+param_columns = "trend_acceleration"
+entry_score_components = "trend_acceleration"
+setup_flags = ["C2", "C3", "C7"]
+acc_flag = "C9"
+entry_rule = "C8&(C6|C9)&C13"
+extra_indicator_fields = ["BarATR_1", "TwoBarTrueRangeVal", "HMASlowSignal"]
+fallback_limits = { PipSpeedLimit = 0.3, MinATRsFromHma = 1.3, MaxATRsFromHma = 2.5, CVDAcelPctLim = 30, CVDDeltaPctLim = 10, CVDSpeedPctLim = 20 }

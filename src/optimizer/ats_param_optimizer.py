@@ -42,23 +42,22 @@ import argparse
 import itertools
 import json
 from dataclasses import dataclass, asdict
-from typing import Optional
+from typing import Any
 
 import numpy as np
 import pandas as pd
 from scipy.stats import mannwhitneyu
 
+from log_schema import Column
 from optimizer_constants import (
-    Column, MIN_N_DEFAULT, PROFIT_HIT_COL, NON_PARAM_COLUMNS,
-    STRATEGY_PARAM_COLUMNS, TradeDataLoader, ColumnSelector, strategy_from_csv_path,
-    existing_file,
+    PROFIT_HIT_COL, NON_PARAM_COLUMNS, TradeDataLoader, ColumnSelector, existing_file,
 )
-
-MAX_CANDIDATES = 25  # cap distinct thresholds tested per parameter (quantile-spaced)
+from settings import ConfigLoader
 
 
 @dataclass
 class ThresholdResult:
+    """Best single-parameter (or boolean flag) filter found and how it compares with taking every trade."""
     param: str
     direction: str          # "ge" (>=) or "le" (<=)
     threshold: float
@@ -73,6 +72,7 @@ class ThresholdResult:
 
 @dataclass
 class ComboResult:
+    """Best two-parameter filter found by the combo sweep."""
     filters: str             # human readable, e.g. "FullDeltaATRs>=9 AND FullAngle>=26"
     n: int
     hit_rate: float
@@ -84,6 +84,7 @@ class ComboResult:
 
 @dataclass
 class SignificanceResult:
+    """Mann-Whitney U test of one parameter: winners vs losers, with a plain-language verdict."""
     param: str
     hit_median: float
     loss_median: float
@@ -99,9 +100,9 @@ class SignificanceResult:
 # forward-test (--compare-filter) evaluation.
 # ============================================================================
 class GridSearchOptimizer:
+    """Grid search over entry-filter thresholds: single parameters, boolean flags and parameter pairs."""
 
-    def __init__(self, min_n: int = MIN_N_DEFAULT, top_n: int = 8,
-                 max_candidates: int = MAX_CANDIDATES):
+    def __init__(self, min_n: int, top_n: int, max_candidates: int) -> None:
         self.min_n = min_n
         self.top_n = top_n
         self.max_candidates = max_candidates
@@ -111,26 +112,30 @@ class GridSearchOptimizer:
     # ------------------------------------------------------------------
     @staticmethod
     def load_trades(csv_path: str) -> pd.DataFrame:
+        """The merged trade CSV with the derived ProfitHit column (see TradeDataLoader)."""
         return TradeDataLoader.load_trades(csv_path, sort_by_entry_date=False)
 
     @staticmethod
-    def split_by_direction(df: pd.DataFrame) -> tuple:
+    def split_by_direction(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
+        """(long trades, short trades), each reset-indexed."""
         return TradeDataLoader.split_by_direction(df)
 
     @staticmethod
-    def get_param_columns(df: pd.DataFrame) -> list:
+    def get_param_columns(df: pd.DataFrame) -> list[str]:
+        """Auto-detected continuous parameter columns (C-flags excluded, >= 3 distinct values)."""
         return ColumnSelector.get_param_columns(df, non_param_columns=NON_PARAM_COLUMNS,
                                                  exclude_boolean_flags=True, min_unique=3)
 
     @staticmethod
-    def get_boolean_flag_columns(df: pd.DataFrame) -> list:
+    def get_boolean_flag_columns(df: pd.DataFrame) -> list[str]:
+        """The ind_C<number> condition-flag columns."""
         return ColumnSelector.get_boolean_flag_columns(df)
 
     # ------------------------------------------------------------------
     # Core stats
     # ------------------------------------------------------------------
     @staticmethod
-    def expectancy_stats(d: pd.DataFrame) -> tuple:
+    def expectancy_stats(d: pd.DataFrame) -> tuple[int, float, float, float]:
         """Returns (n, hit_rate, expectancy, total_pl) for a trade subset."""
         n = len(d)
         if n == 0:
@@ -138,7 +143,7 @@ class GridSearchOptimizer:
         return (n, float(d[PROFIT_HIT_COL].mean()), float(d[Column.PROFIT_LOSS.value].mean()),
                 float(d[Column.PROFIT_LOSS.value].sum()))
 
-    def candidate_thresholds(self, values: np.ndarray, max_candidates: Optional[int] = None) -> np.ndarray:
+    def candidate_thresholds(self, values: np.ndarray, max_candidates: int | None = None) -> np.ndarray:
         """Distinct, quantile-spaced candidate thresholds -- keeps sweeps fast on
         columns with many unique values without materially changing the result
         (the expectancy-vs-threshold curve is smooth enough that sampling ~25
@@ -153,7 +158,7 @@ class GridSearchOptimizer:
     # ------------------------------------------------------------------
     # Single-parameter sweep, significance test, boolean flag test
     # ------------------------------------------------------------------
-    def single_param_sweep(self, d: pd.DataFrame, param: str) -> Optional[ThresholdResult]:
+    def single_param_sweep(self, d: pd.DataFrame, param: str) -> ThresholdResult | None:
         """Finds the threshold/direction for `param` that maximizes expectancy,
         subject to the minimum sample size guard. Vectorized with numpy for speed."""
         baseline_n, _, baseline_exp, _ = self.expectancy_stats(d)
@@ -192,7 +197,8 @@ class GridSearchOptimizer:
         return best
 
     @staticmethod
-    def significance_test(d: pd.DataFrame, param: str) -> Optional[SignificanceResult]:
+    def significance_test(d: pd.DataFrame, param: str) -> SignificanceResult | None:
+        """Do winners and losers differ on `param`? None with fewer than 5 of either or when the test fails."""
         hit = d.loc[d[PROFIT_HIT_COL], param].dropna()
         loss = d.loc[~d[PROFIT_HIT_COL], param].dropna()
         if len(hit) < 5 or len(loss) < 5:
@@ -214,7 +220,8 @@ class GridSearchOptimizer:
             p_value=float(p), n_hit=len(hit), n_loss=len(loss), verdict=verdict,
         )
 
-    def boolean_flag_test(self, d: pd.DataFrame, flag: str) -> Optional[ThresholdResult]:
+    def boolean_flag_test(self, d: pd.DataFrame, flag: str) -> ThresholdResult | None:
+        """Expectancy of the trades where `flag` == 1 vs all trades; None when fewer than min_n trades have it."""
         baseline_n, _, baseline_exp, _ = self.expectancy_stats(d)
         if baseline_n == 0:
             return None
@@ -233,7 +240,8 @@ class GridSearchOptimizer:
     # 2-parameter combo sweep
     # ------------------------------------------------------------------
     def combo_sweep(self, d: pd.DataFrame, param_a: str, param_b: str,
-                     directions_a=("ge", "le"), directions_b=("ge", "le")) -> Optional[ComboResult]:
+                     directions_a: tuple[str, ...] = ("ge", "le"),
+                     directions_b: tuple[str, ...] = ("ge", "le")) -> ComboResult | None:
         """Two-parameter joint threshold sweep, maximizing expectancy.
         Vectorized with numpy and capped candidate thresholds so the O(V_a * V_b)
         grid stays fast even when called across many parameter pairs."""
@@ -287,7 +295,11 @@ class GridSearchOptimizer:
     # ------------------------------------------------------------------
     # Per-direction analysis
     # ------------------------------------------------------------------
-    def analyze_direction(self, d: pd.DataFrame, label: str, params: list, flags: list) -> dict:
+    def analyze_direction(self, d: pd.DataFrame, label: str, params: list[str], flags: list[str]) -> dict[str, Any]:
+        """Full report for one direction: baseline, significance tests, best single filters, flags, top combos.
+
+        O(params * max_candidates * n) for the singles plus O(top_n^2 * 12^2 * n) for the combos.
+        """
         baseline_n, baseline_hit, baseline_exp, baseline_pl = self.expectancy_stats(d)
         result = {
             "direction": label,
@@ -346,7 +358,7 @@ class GridSearchOptimizer:
     # --compare-filter forward-test evaluation
     # ------------------------------------------------------------------
     @staticmethod
-    def parse_filter_string(filter_str: str) -> list:
+    def parse_filter_string(filter_str: str) -> list[tuple[str, str, float]]:
         """Parses 'ind_FullDeltaATRs>=9,ind_FullAngle>=26' into [(col, op, val), ...]."""
         clauses = []
         for part in filter_str.split(","):
@@ -361,7 +373,8 @@ class GridSearchOptimizer:
         return clauses
 
     @staticmethod
-    def apply_filter(d: pd.DataFrame, clauses: list) -> pd.DataFrame:
+    def apply_filter(d: pd.DataFrame, clauses: list[tuple[str, str, float]]) -> pd.DataFrame:
+        """The trades that pass every (column, operator, value) clause."""
         sub = d
         ops = {
             ">=": lambda s, c, v: s[s[c] >= v],
@@ -377,7 +390,8 @@ class GridSearchOptimizer:
     # ------------------------------------------------------------------
     # Result formatting
     # ------------------------------------------------------------------
-    def print_direction_report(self, rep: dict) -> None:
+    def print_direction_report(self, rep: dict[str, Any]) -> None:
+        """Prints one direction's analyze_direction report."""
         b = rep["baseline"]
         print(f"\n{'='*70}")
         print(f" {rep['direction'].upper()}  (n={b['n']}, hit_rate={b['hit_rate']:.1%}, "
@@ -416,7 +430,8 @@ class GridSearchOptimizer:
                   f"expectancy=${c['expectancy']:.2f} (+${c['improvement']:.2f} vs baseline, "
                   f"total P/L=${c['total_pl']:.2f})")
 
-    def print_recommendations(self, long_rep: dict, short_rep: dict) -> None:
+    def print_recommendations(self, long_rep: dict[str, Any], short_rep: dict[str, Any]) -> None:
+        """Prints the filters worth testing next, with the overfitting caveats."""
         print(f"\n{'='*70}")
         print(" RECOMMENDATIONS")
         print(f"{'='*70}")
@@ -450,13 +465,17 @@ class GridSearchOptimizer:
             print()
 
 
-def main():
+def main() -> None:
+    """Run the grid search on one merged trade CSV and print / write the report."""
+    config = ConfigLoader.load_or_exit()
+    settings = config.optimizer
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("csv_path", type=existing_file, help="Path to the merged trade CSV")
-    ap.add_argument("--min-n", type=int, default=MIN_N_DEFAULT,
-                    help=f"Minimum trades required in a filtered subset (default {MIN_N_DEFAULT})")
-    ap.add_argument("--top-n", type=int, default=8,
-                    help="How many top single-parameters to carry into combo search / report (default 8)")
+    ap.add_argument("--min-n", type=int, default=settings.min_n,
+                    help=f"Minimum trades required in a filtered subset (default {settings.min_n})")
+    ap.add_argument("--top-n", type=int, default=settings.param.top_n,
+                    help=f"How many top single-parameters to carry into combo search / report "
+                         f"(default {settings.param.top_n})")
     ap.add_argument("--params", default=None,
                     help="Comma-separated list of numeric parameter columns to analyze "
                          "(default: use strategy parameters or auto-detect)")
@@ -467,9 +486,10 @@ def main():
                          "e.g. \"ind_FullDeltaATRs>=9,ind_FullAngle>=26\"")
     ap.add_argument("--direction", choices=["long", "short", "both"], default="both",
                     help="Restrict --compare-filter evaluation to one direction (default both)")
+    ConfigLoader.add_env_argument(ap)
     args = ap.parse_args()
 
-    opt = GridSearchOptimizer(min_n=args.min_n, top_n=args.top_n)
+    opt = GridSearchOptimizer(min_n=args.min_n, top_n=args.top_n, max_candidates=settings.param.max_candidates)
 
     df = opt.load_trades(args.csv_path)
     if args.params is not None:
@@ -486,10 +506,10 @@ def main():
         if non_numeric_params:
             ap.error(f"parameters must be numeric columns: {non_numeric_params}")
     else:
-        strategy = strategy_from_csv_path(args.csv_path)
+        strategy = config.strategy_for_file(args.csv_path)
         if strategy:
             params = [
-                column for column in STRATEGY_PARAM_COLUMNS[strategy]
+                column for column in config.param_columns(strategy)
                 if column in df.columns
                 and pd.api.types.is_numeric_dtype(df[column])
                 and df[column].nunique(dropna=True) >= 3

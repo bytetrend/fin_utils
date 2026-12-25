@@ -55,7 +55,6 @@ import argparse
 import json
 import warnings
 from dataclasses import dataclass, asdict
-from typing import Optional
 
 import numpy as np
 import pandas as pd
@@ -73,15 +72,17 @@ try:
 except ImportError:
     SHAP_AVAILABLE = False
 
+from log_schema import Column
 from optimizer_constants import (
-    Column, PROFIT_HIT_COL, NON_PARAM_COLUMNS, MIN_TRADES_FOR_MODEL_DEFAULT,
-    STRATEGY_PARAM_COLUMNS, TradeDataLoader, ColumnSelector, EntryPathAnalyzer,
-    strategy_from_csv_path, existing_file,
+    PROFIT_HIT_COL, NON_PARAM_COLUMNS, TradeDataLoader, ColumnSelector, EntryPathAnalyzer,
+    existing_file,
 )
+from settings import ConfigLoader
 
 
 @dataclass
 class ParamImportance:
+    """Permutation importance of one parameter and which way it pushes the win probability."""
     param: str
     permutation_importance_mean: float
     permutation_importance_std: float
@@ -92,6 +93,7 @@ class ParamImportance:
 
 @dataclass
 class DirectionModelResult:
+    """Cross-validated classifier result for one direction: AUC and the ranked parameter importances."""
     direction_label: str
     n: int
     baseline_hit_rate: float
@@ -99,8 +101,8 @@ class DirectionModelResult:
     cv_auc_std: float
     has_signal: bool
     model_used: str
-    importances: list             # list[ParamImportance], sorted descending
-    warning: Optional[str] = None
+    importances: list[ParamImportance]   # sorted descending
+    warning: str | None = None
 
 
 # ============================================================================
@@ -109,10 +111,10 @@ class DirectionModelResult:
 # SHAP values, and run entry-path stratification.
 # ============================================================================
 class FeatureImportanceAnalyzer:
+    """Ranks parameters by how much they help a classifier predict winning trades (permutation importance, SHAP)."""
 
-    def __init__(self, model_kind: str = "random_forest", cv_folds: int = 5,
-                 seed: int = 42, run_shap: bool = True,
-                 min_trades_for_model: int = MIN_TRADES_FOR_MODEL_DEFAULT):
+    def __init__(self, model_kind: str, cv_folds: int, seed: int, min_trades_for_model: int,
+                 run_shap: bool = True) -> None:
         self.model_kind = model_kind
         self.cv_folds = cv_folds
         self.seed = seed
@@ -124,14 +126,17 @@ class FeatureImportanceAnalyzer:
     # ------------------------------------------------------------------
     @staticmethod
     def load_trades(csv_path: str) -> pd.DataFrame:
+        """The merged trade CSV with the derived ProfitHit column (row order kept)."""
         return TradeDataLoader.load_trades(csv_path, sort_by_entry_date=False)
 
     @staticmethod
-    def split_by_direction(df: pd.DataFrame) -> tuple:
+    def split_by_direction(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
+        """(long trades, short trades), each reset-indexed."""
         return TradeDataLoader.split_by_direction(df)
 
     @staticmethod
-    def get_param_columns(df: pd.DataFrame, explicit: Optional[list] = None) -> list:
+    def get_param_columns(df: pd.DataFrame, explicit: list[str] | None = None) -> list[str]:
+        """`explicit` columns (validated) or every numeric parameter incl. the C-flags with >= 2 distinct values."""
         # Unlike the threshold-sweep scripts, this one WANTS the boolean
         # C-flags included -- it ranks them alongside continuous parameters
         # rather than testing them separately.
@@ -160,7 +165,8 @@ class FeatureImportanceAnalyzer:
     # ------------------------------------------------------------------
     # Model construction
     # ------------------------------------------------------------------
-    def build_model(self, seed: int):
+    def build_model(self, seed: int) -> RandomForestClassifier | GradientBoostingClassifier:
+        """A fresh, unfitted classifier of the configured kind. Raises ValueError for an unknown kind."""
         if self.model_kind == "random_forest":
             return RandomForestClassifier(
                 n_estimators=150, max_depth=4, min_samples_leaf=8,
@@ -176,7 +182,8 @@ class FeatureImportanceAnalyzer:
     # ------------------------------------------------------------------
     # Per-direction analysis
     # ------------------------------------------------------------------
-    def analyze_direction(self, df: pd.DataFrame, label: str, params: list) -> DirectionModelResult:
+    def analyze_direction(self, df: pd.DataFrame, label: str, params: list[str]) -> DirectionModelResult:
+        """Cross-validated AUC and permutation importance of `params` for one direction's trades."""
         n = len(df)
         baseline_hit = float(df[PROFIT_HIT_COL].mean()) if n else float("nan")
 
@@ -285,7 +292,7 @@ class FeatureImportanceAnalyzer:
             importances=importances, warning=warning,
         )
 
-    def shap_summary(self, df: pd.DataFrame, params: list) -> Optional[dict]:
+    def shap_summary(self, df: pd.DataFrame, params: list[str]) -> dict[str, float] | None:
         """Fits one model on all data (for interpretability only, not
         evaluation) and returns mean absolute SHAP value per parameter -- a
         second, independent view of importance that also captures
@@ -316,7 +323,8 @@ class FeatureImportanceAnalyzer:
     # Result formatting
     # ------------------------------------------------------------------
     @staticmethod
-    def print_result(r: DirectionModelResult, shap_vals: Optional[dict]):
+    def print_result(r: DirectionModelResult, shap_vals: dict[str, float] | None) -> None:
+        """Prints one direction's ranking, with the SHAP view next to it when available."""
         print(f"\n{'='*72}")
         print(f" {r.direction_label.upper()}  (n={r.n}, baseline hit rate={r.baseline_hit_rate:.1%})")
         print(f"{'='*72}")
@@ -347,30 +355,38 @@ class FeatureImportanceAnalyzer:
                   f"for an independent interaction-aware cross-check.)")
 
 
-def main():
+def main() -> None:
+    """Rank the parameters of one merged trade CSV and print / write the report."""
+    config = ConfigLoader.load_or_exit()
+    settings = config.optimizer
+    fi = settings.feature_importance
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("csv_path", type=existing_file, help="Path to the merged trade CSV")
-    ap.add_argument("--model", choices=["random_forest", "gradient_boosting"], default="random_forest",
-                    help="Classifier used for importance ranking (default random_forest)")
-    ap.add_argument("--cv-folds", type=int, default=5, help="Number of cross-validation folds (default 5)")
+    ap.add_argument("--model", choices=["random_forest", "gradient_boosting"], default=fi.model,
+                    help=f"Classifier used for importance ranking (default {fi.model})")
+    ap.add_argument("--cv-folds", type=int, default=fi.cv_folds,
+                    help=f"Number of cross-validation folds (default {fi.cv_folds})")
     ap.add_argument("--params", default=None,
                     help="Comma-separated list of parameter columns to rank "
                          "(default: auto-detect all numeric ind_* columns)")
-    ap.add_argument("--seed", type=int, default=42, help="Random seed for reproducibility")
+    ap.add_argument("--seed", type=int, default=settings.seed,
+                    help=f"Random seed for reproducibility (default {settings.seed})")
     ap.add_argument("--no-shap", action="store_true", help="Skip SHAP computation even if installed")
     ap.add_argument("--output", default=None, help="Optional path to write the full JSON report")
     EntryPathAnalyzer.add_cli_args(ap)
+    ConfigLoader.add_env_argument(ap)
     args = ap.parse_args()
 
-    analyzer = FeatureImportanceAnalyzer(model_kind=args.model, cv_folds=args.cv_folds,
-                                          seed=args.seed, run_shap=not args.no_shap)
+    analyzer = FeatureImportanceAnalyzer(model_kind=args.model, cv_folds=args.cv_folds, seed=args.seed,
+                                          min_trades_for_model=fi.min_trades_for_model,
+                                          run_shap=not args.no_shap)
 
     df = analyzer.load_trades(args.csv_path)
     explicit_params = [p.strip() for p in args.params.split(",")] if args.params else None
     if explicit_params is None:
-        strategy = strategy_from_csv_path(args.csv_path)
+        strategy = config.strategy_for_file(args.csv_path)
         if strategy:
-            mapped_params = STRATEGY_PARAM_COLUMNS[strategy]
+            mapped_params = config.param_columns(strategy)
             flags = ColumnSelector.get_boolean_flag_columns(df)
             explicit_params = [
                 column for column in mapped_params + flags
@@ -396,7 +412,9 @@ def main():
         print(f"  Entry-path stratification ON: pattern_col={path_cfg['pattern_col']} "
               f"(>= {path_cfg['min_pattern']}), cvd_col={path_cfg['cvd_col']} (>= {path_cfg['min_cvd']})")
 
-    def run_one(sub_df: pd.DataFrame, label: str, seed_offset: int, use_params: list):
+    def run_one(sub_df: pd.DataFrame, label: str, seed_offset: int,
+                use_params: list[str]) -> tuple[DirectionModelResult, dict[str, float] | None]:
+        """Analyze and print one subset of trades; returns (result, SHAP values or None)."""
         result = analyzer.analyze_direction(sub_df, label, use_params)
         shap_vals = None
         if analyzer.run_shap and result.importances:

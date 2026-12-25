@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-signal_pickup_report.py - did the strategy receive every signal the indicator sent?
+ind_strat_signal_check.py - did the strategy receive every signal the indicator sent?
 
 Matches each indicator signal (one row per signal in <log>-trigger.csv, C:\\Invest\\logs\\ind) with the strategy's
 signals log (<LogPath>-<date>-signals.csv, C:\\Invest\\logs\\signal: one row per tick while the strategy is flat and holds
@@ -20,8 +20,8 @@ The health figure is   received / (received + missed)   per chart; it should be 
 blocked_* and no_strategy_output are reported separately because they are not lost by the signal hand-over.
 
 Usage
-  python signal_pickup_report.py --strategy AtsTrendAcceleration
-  python signal_pickup_report.py --strategy AtsSlowReversal --ind-dir D:\\logs\\ind --signal-dir D:\\logs\\signal -r
+  python ind_strat_signal_check.py --strategy AtsTrendAcceleration
+  python ind_strat_signal_check.py --strategy AtsSlowReversal --ind-dir D:\\logs\\ind --signal-dir D:\\logs\\signal -r
          [--entry-cutoff 15:15] [--pending-bars 2] [--out C:\\Invest\\logs\\merged]
 Output: <out>\\<Strategy>-signal_pickup.csv (one row per indicator signal) and
         <out>\\<Strategy>-signal_pickup_by_chart.csv (one row per chart), plus a console summary.
@@ -31,12 +31,16 @@ import argparse, glob, os, re, sys
 import numpy as np
 import pandas as pd
 
+from log_schema import LogSuffix
+from settings import ConfigLoader
 
-def files(folder, pattern, recursive):
+
+def files(folder: str, pattern: str, recursive: bool) -> list[str]:
+    """Sorted paths matching `pattern` in `folder` (and below it when recursive)."""
     return sorted(glob.glob(os.path.join(folder, '**' if recursive else '', pattern), recursive=recursive))
 
 
-def chart_from_name(path, strategy):
+def chart_from_name(path: str, strategy: str) -> tuple[str | None, int | None]:
     """<Strategy>-<Symbol>-<BarType>-<Interval>-... -> (symbol, interval)"""
     parts = os.path.basename(path)[len(strategy) + 1:].split('-')
     try:
@@ -45,13 +49,14 @@ def chart_from_name(path, strategy):
         return None, None
 
 
-def date_from_name(path):
+def date_from_name(path: str) -> str | None:
+    """YYYYMMDD run date in a strategy log name (...-<date>-[<time>-]signals|trades|orders|legs.csv), else None."""
     m = re.search(r'-(\d{8})-(?:\d{6}-)?(?:signals|trades|orders|legs)\.csv$', os.path.basename(path))
     return m.group(1) if m else None
 
 
-def read_csv_any(path):
-    """Read a log that may repeat its header or miss it at the top."""
+def read_csv_any(path: str) -> pd.DataFrame | None:
+    """Read a log that may repeat its header or miss it at the top; None for an empty file. All cells stay str."""
     with open(path, encoding='latin-1') as f:
         lines = [l.rstrip('\r\n') for l in f if l.strip()]
     if not lines:
@@ -62,9 +67,10 @@ def read_csv_any(path):
     return pd.DataFrame(rows, columns=head)
 
 
-def load_indicator(ind_dir, strategy, recursive):
+def load_indicator(ind_dir: str, strategy: str, recursive: bool) -> pd.DataFrame:
+    """One row per indicator signal from the <log>-trigger.csv files; exits when there are none."""
     out = []
-    for p in files(ind_dir, f'{strategy}-*-trigger.csv', recursive):
+    for p in files(ind_dir, f'{strategy}-*{LogSuffix.TRIGGER}', recursive):
         d = read_csv_any(p)
         if d is None or 'SignalSent' not in d:
             continue
@@ -76,23 +82,27 @@ def load_indicator(ind_dir, strategy, recursive):
             'date': d.BarDate.astype(str), 'time': d.BarTime, 'bar': pd.to_numeric(d.BarNumber).astype(int),
             'dir': pd.to_numeric(d.SignalSent).astype(int), 'trigger_file': os.path.basename(p)}))
     if not out:
-        sys.exit(f'No {strategy}-*-trigger.csv files in {ind_dir}')
+        sys.exit(f'No {strategy}-*{LogSuffix.TRIGGER} files in {ind_dir}')
     s = pd.concat(out, ignore_index=True)
     # the same chart/day replayed twice: keep the latest run (files sorted, run time in the name)
     return s.drop_duplicates(['symbol', 'interval', 'date', 'bar', 'dir'], keep='last')
 
 
-def load_strategy(signal_dir, strategy, recursive):
-    sig, trd, alive = [], [], set()
-    for p in files(signal_dir, f'{strategy}-*.csv', recursive):
+def load_strategy(signal_dir: str, strategy: str,
+                  recursive: bool) -> tuple[pd.DataFrame, pd.DataFrame, set[tuple[str, int | None, str]]]:
+    """(signals the strategy received, trades it opened, {(symbol, interval, date) it wrote anything for})."""
+    sig: list[pd.DataFrame] = []
+    trd: list[pd.DataFrame] = []
+    alive: set[tuple[str, int | None, str]] = set()
+    for p in files(signal_dir, f'{strategy}-*{LogSuffix.CSV}', recursive):
         name = os.path.basename(p)
-        if name.endswith('-params.csv'):
+        if name.endswith(LogSuffix.PARAMS):
             continue
         sym, iv = chart_from_name(p, strategy)
         day = date_from_name(p)
         if sym and day:
             alive.add((sym, iv, day))  # the strategy wrote something for this chart and day
-        if name.endswith('-signals.csv'):
+        if name.endswith(LogSuffix.SIGNALS):
             d = read_csv_any(p)
             if d is None or d.empty:
                 continue
@@ -102,7 +112,7 @@ def load_strategy(signal_dir, strategy, recursive):
                 'date': d.BarDate.astype(str), 'bar': pd.to_numeric(d.SignalBar).astype(int),
                 'dir': np.sign(pd.to_numeric(d.EntrySignal)).astype(int),
                 'seen_bar': pd.to_numeric(d.BarNumber).astype(int), 'seen_time': d.BarTime}))
-        elif name.endswith('-trades.csv'):
+        elif name.endswith(LogSuffix.TRADES):
             d = read_csv_any(p)
             if d is None or d.empty:
                 continue
@@ -119,7 +129,12 @@ def load_strategy(signal_dir, strategy, recursive):
     return sig, trd, alive
 
 
-def classify(ind, sig, trd, alive, cutoff, pending_bars):
+def classify(ind: pd.DataFrame, sig: pd.DataFrame, trd: pd.DataFrame, alive: set[tuple[str, int | None, str]],
+             cutoff: str, pending_bars: int) -> pd.DataFrame:
+    """Each indicator signal with its status (received_traded, ..., missed) and reason; see the module doc.
+
+    O(n) merges plus one pass over the signals; the per-chart lookups are dicts built once.
+    """
     key = ['symbol', 'interval', 'date', 'bar', 'dir']
     first = sig.sort_values(['seen_bar']).groupby(key, as_index=False).first()
     s = ind.merge(first, on=key, how='left')
@@ -150,15 +165,21 @@ def classify(ind, sig, trd, alive, cutoff, pending_bars):
     return s
 
 
-def main():
+def main() -> None:
+    """Classify every indicator signal of one strategy and write the per-signal and per-chart CSVs."""
+    config = ConfigLoader.load_or_exit()
+    paths, check = config.paths, config.reports.signal_check
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--strategy', required=True)
-    ap.add_argument('--ind-dir', default=r'C:\Invest\logs\ind')
-    ap.add_argument('--signal-dir', default=r'C:\Invest\logs\signal')
-    ap.add_argument('--out', default=r'C:\Invest\logs\merged')
+    ap.add_argument('--strategy', required=True, choices=config.strategy_names)
+    ap.add_argument('--ind-dir', default=str(paths.log_ind_dir), help=f'default {paths.log_ind_dir}')
+    ap.add_argument('--signal-dir', default=str(paths.log_signal_dir), help=f'default {paths.log_signal_dir}')
+    ap.add_argument('--out', default=str(paths.out_dir), help=f'default {paths.out_dir}')
     ap.add_argument('-r', '--recursive', action='store_true')
-    ap.add_argument('--entry-cutoff', default='15:15', help='strategy entry cutoff HH:MM (SessionEntryMinutesLimit)')
-    ap.add_argument('--pending-bars', type=int, default=2, help='bars a received signal blocks new ones (MaxBarsFromSignal + 1)')
+    ap.add_argument('--entry-cutoff', default=check.entry_cutoff,
+                    help=f'strategy entry cutoff HH:MM (SessionEntryMinutesLimit, default {check.entry_cutoff})')
+    ap.add_argument('--pending-bars', type=int, default=check.pending_bars,
+                    help=f'bars a received signal blocks new ones (MaxBarsFromSignal + 1, default {check.pending_bars})')
+    ConfigLoader.add_env_argument(ap)
     a = ap.parse_args()
 
     ind = load_indicator(a.ind_dir, a.strategy, a.recursive)
